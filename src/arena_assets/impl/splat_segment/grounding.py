@@ -390,7 +390,8 @@ def carve_and_annotate_splat_object(
                 collider_mesh=None,
             )
             try:
-                cg_res = collider_gen.generate(bundle_dir, model_name)
+                cg_res = collider_gen.generate(bundle_dir)
+                collider_gen.attach_points(bundle_dir, cg_res.points, cg_res.triangles, cg_res.source)
                 col_file = f"{model_name}{collider.SUFFIX}"
                 col_tris = int(len(cg_res.triangles))
                 collider_mode = "collider_gen_tsdf"

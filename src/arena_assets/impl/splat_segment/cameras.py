@@ -108,7 +108,8 @@ def _fill_nan_nearest(grid: np.ndarray) -> np.ndarray:
     if importlib.util.find_spec("scipy") is not None:
         from scipy import ndimage
 
-        _, inds = ndimage.distance_transform_edt(missing, return_indices=True)
+        inds = ndimage.distance_transform_edt(missing, return_distances=False, return_indices=True)
+        assert isinstance(inds, np.ndarray)
         return grid[tuple(inds)].astype(np.float32)
 
     vy, vx = np.nonzero(~missing)
@@ -144,9 +145,8 @@ def _box_blur_3x3(grid: np.ndarray) -> np.ndarray:
 def _medial_skeleton(mask: np.ndarray) -> np.ndarray:
     """Compute binary medial skeleton of walkable mask (uses `skimage` when installed, else Chamfer distance ridge)."""
     if importlib.util.find_spec("skimage") is not None:
-        from skimage.morphology import medial_axis
-
-        return np.asarray(medial_axis(mask), dtype=bool)
+        sk_morph = importlib.import_module("skimage.morphology")
+        return np.asarray(sk_morph.medial_axis(mask), dtype=bool)
 
     # Pure-NumPy Chamfer 3-4 distance transform + local ridge maxima
     h, w = mask.shape

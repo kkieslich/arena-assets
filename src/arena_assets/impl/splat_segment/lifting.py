@@ -325,10 +325,12 @@ def fuse_multiview_clusters(
         mid_cnt = int(np.sum((col_rel_z >= 1.20) & (col_rel_z < cfg.ceiling_band_m[0])))
         reaches_ceil = upper_cnt >= cfg.min_ceiling_column_gaussians and mid_cnt >= cfg.min_ceiling_column_gaussians and min(w, d) >= 0.35
 
-        votes: collections.Counter[str] = collections.Counter()
+        votes: dict[str, float] = {}
         for m in member_ids:
-            votes[observations[m].label] += observations[m].score
-        top_lbl = votes.most_common(1)[0][0]
+            lbl = observations[m].label
+            votes[lbl] = votes.get(lbl, 0.0) + float(observations[m].score)
+        sorted_votes = sorted(votes.items(), key=lambda kv: kv[1], reverse=True)
+        top_lbl = sorted_votes[0][0]
 
         cand_counter += 1
         raw_candidates.append(
@@ -338,7 +340,7 @@ def fuse_multiview_clusters(
                 num_masks=len(member_ids),
                 gaussian_ids=g_arr,
                 label=top_lbl,
-                label_votes={k: round(float(v), 3) for k, v in votes.most_common(4)},
+                label_votes={k: round(float(v), 3) for k, v in sorted_votes[:4]},
                 cx=round(cx, 4),
                 cy=round(cy, 4),
                 z_floor=round(fz_center, 4),
