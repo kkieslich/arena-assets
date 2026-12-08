@@ -76,9 +76,7 @@ def _write_synthetic_colored_splat_usda(bundle_dir: Path, name: str) -> Path:
 
     sh_api = UsdVol.ParticleFieldSphericalHarmonicsAttributeAPI.Apply(prim)
     sh_api.CreateRadianceSphericalHarmonicsDegreeAttr(0)
-    sh_api.CreateRadianceSphericalHarmonicsCoefficientsAttr(
-        Vt.Vec3fArray([Gf.Vec3f(float(c[0]), float(c[1]), float(c[2])) for c in sh0])
-    )
+    sh_api.CreateRadianceSphericalHarmonicsCoefficientsAttr(Vt.Vec3fArray([Gf.Vec3f(float(c[0]), float(c[1]), float(c[2])) for c in sh0]))
 
     stage.GetRootLayer().Save()
     return usd_path
