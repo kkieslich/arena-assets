@@ -219,7 +219,15 @@ def test_floor_elevation_medial_cameras_and_multiview_3d_cluster_fusion() -> Non
     z_est = fgrid.lookup(np.array([[4.0, 0.6], [7.0, -0.5]]))
     assert np.allclose(z_est, [0.20, 0.35], atol=0.09)
 
-    cams = plan_medial_cameras(fgrid.walk_mask, fgrid.x0, fgrid.y0, fgrid.cell_m, fgrid, spacing_m=3.5, image_size=64)
+    cams = plan_medial_cameras(
+        fgrid.walk_mask,
+        fgrid.x0,
+        fgrid.y0,
+        fgrid.cell_m,
+        fgrid,
+        spacing_m=3.5,
+        image_size=64,
+    )
     assert len(cams) >= 4
 
     n_all = len(all_pts)
@@ -277,7 +285,9 @@ def test_floor_elevation_medial_cameras_and_multiview_3d_cluster_fusion() -> Non
         assert by_lbl["pillar"].reaches_ceiling
 
 
-def test_vlm_grounding_reconciliation_and_carved_asa_bundle_lint(tmp_path: Path) -> None:
+def test_vlm_grounding_reconciliation_and_carved_asa_bundle_lint(
+    tmp_path: Path,
+) -> None:
     dark_img = np.full((32, 32, 3), 24, dtype=np.uint8)
     brightened = auto_brighten_rgb(dark_img)
     assert float(brightened.mean()) > float(dark_img.mean()) * 1.8
@@ -333,7 +343,10 @@ def test_vlm_grounding_reconciliation_and_carved_asa_bundle_lint(tmp_path: Path)
         reaches_ceiling=True,
         upper_column_gaussians=220,
     )
-    col_sem = parse_vlm_grounding_json('{"is_discrete_object": true, "label": "cabinet", "asa_kind": "cabinet"}', col_cand)
+    col_sem = parse_vlm_grounding_json(
+        '{"is_discrete_object": true, "label": "cabinet", "asa_kind": "cabinet"}',
+        col_cand,
+    )
     assert not col_sem.is_discrete_object
 
     # Carve synthetic 3DGS bench bundle and verify 0 ASA lint findings!
@@ -346,3 +359,111 @@ def test_vlm_grounding_reconciliation_and_carved_asa_bundle_lint(tmp_path: Path)
     ann_file = carved.bundle_dir / ANNOTATION_NAME
     assert ann_file.is_file()
     assert lint_file(ann_file, load_spec()) == []
+
+
+def _point_in_poly(pt: tuple[float, float], ring: tuple[tuple[float, float], ...]) -> bool:
+    inside = False
+    x, y = pt
+    n = len(ring)
+    for i in range(n):
+        x0, y0 = ring[i]
+        x1, y1 = ring[(i + 1) % n]
+        if (y0 > y) != (y1 > y):
+            x_int = (x1 - x0) * (y - y0) / (y1 - y0) + x0
+            if x < x_int:
+                inside = not inside
+    return inside
+
+
+def test_watertight_wall_protrusion_flattening() -> None:
+    from arena_assets.impl.splat_segment import (
+        CarvedFootprint2D,
+        WallChain2D,
+        flatten_carved_wall_protrusions,
+        rasterize_wall_strokes_mask,
+    )
+
+    # 1. Outer room boundary with an inward U-shaped bench protrusion along the south wall (y = 0)
+    outer_with_bulge = WallChain2D(
+        path=(
+            (0.0, 0.0),
+            (3.0, 0.0),
+            (3.0, 0.55),
+            (4.6, 0.55),
+            (4.6, 0.0),
+            (8.0, 0.0),
+            (8.0, 6.0),
+            (0.0, 6.0),
+        ),
+        closed=True,
+        kind="scan_boundary",
+    )
+    bench_obb = CarvedFootprint2D(name="bench_01", cx=3.8, cy=0.28, width=1.65, depth=0.56)
+
+    # 2. Structural pillar island with an adjacent cylindrical bin bulge on its west face
+    pillar_with_bin = WallChain2D(
+        path=(
+            (150.767, 48.31),
+            (151.664, 48.311),
+            (151.929, 48.576),
+            (151.889, 48.864),
+            (151.704, 49.049),
+            (151.336, 49.089),
+            (150.753, 48.627),
+            (150.672, 48.386),
+        ),
+        closed=True,
+        kind="scan_boundary",
+    )
+    bin_obb = CarvedFootprint2D(
+        name="trash_bin",
+        cx=150.9334,
+        cy=48.5478,
+        width=0.3866,
+        depth=0.4012,
+        yaw=-0.7669,
+    )
+    assert _point_in_poly((150.9334, 48.5478), pillar_with_bin.path)
+
+    # 3. Free-standing table island completely enclosed by its carved OBB + non-target scan_end wall
+    table_loop = WallChain2D(
+        path=((4.0, 3.0), (5.0, 3.0), (5.0, 3.6), (4.0, 3.6)),
+        closed=True,
+        kind="scan_boundary",
+    )
+    table_obb = CarvedFootprint2D(name="table_01", cx=4.5, cy=3.3, width=1.1, depth=0.7)
+    end_cap = WallChain2D(path=((4.0, 3.3), (5.0, 3.3)), closed=False, kind="scan_end")
+
+    rep = flatten_carved_wall_protrusions(
+        [outer_with_bulge, pillar_with_bin, table_loop, end_cap],
+        [bench_obb, bin_obb, table_obb],
+        margin=0.14,
+    )
+    assert rep.dropped_loops == 1
+    assert rep.flattened_bulges == 2
+    assert len(rep.walls) == 3
+
+    flat_outer, flat_pillar, kept_cap = rep.walls
+    assert flat_outer.closed
+    assert all(abs(pt[1]) < 1e-4 or abs(pt[1] - 6.0) < 1e-4 for pt in flat_outer.path)
+    assert _point_in_poly((3.8, 0.28), flat_outer.path)
+
+    assert flat_pillar.closed
+    assert len(flat_pillar.path) == 7
+    assert not _point_in_poly((150.9334, 48.5478), flat_pillar.path)
+    assert _point_in_poly((151.55, 48.70), flat_pillar.path)
+    assert kept_cap == end_cap
+
+    mask = rasterize_wall_strokes_mask(
+        [flat_outer],
+        origin_xy=(-0.5, -0.5),
+        resolution=0.05,
+        width_px=200,
+        height_px=150,
+    )
+    # Vacated bench center (3.8, 0.28) is free, straight south wall chord (3.8, 0.0) is occupied
+    bench_col = round((3.8 - (-0.5)) / 0.05)
+    bench_row = 150 - 1 - round((0.28 - (-0.5)) / 0.05)
+    wall_row = 150 - 1 - round((0.0 - (-0.5)) / 0.05)
+    assert not bool(mask[bench_row, bench_col])
+    assert bool(mask[wall_row, bench_col])
