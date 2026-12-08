@@ -310,9 +310,8 @@ def compute_tactile_rib_response(
 def _skeletonize_mask(mask: np.ndarray) -> np.ndarray:
     """Binary 1-pixel thinning (uses `skimage.morphology.skeletonize` when installed, else vectorized Zhang-Suen)."""
     if importlib.util.find_spec("skimage") is not None:
-        from skimage.morphology import skeletonize
-
-        return np.asarray(skeletonize(mask), dtype=bool)
+        sk_morph = importlib.import_module("skimage.morphology")
+        return np.asarray(sk_morph.skeletonize(mask), dtype=bool)
 
     img = np.pad(mask.astype(np.uint8), 1, mode="constant")
     changed = True
