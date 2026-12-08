@@ -1,0 +1,350 @@
+"""Unit tests for colored 3DGS SH-0 rendering, 4-rib Gabor tactile extraction, multi-view 3D mask lifting, and ASA bundle emission."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+from pxr import Gf, Usd, UsdGeom, UsdVol, Vt
+
+from arena_assets.impl import ANNOTATION_NAME
+from arena_assets.impl.collider_gen import cameras as cg_cameras
+from arena_assets.impl.collider_gen import gaussians as cg_gaussians
+from arena_assets.impl.collider_gen import render as cg_render
+from arena_assets.impl.splat_segment import (
+    ClusterConfig,
+    SegmentedObject3D,
+    TactileConfig,
+    auto_brighten_rgb,
+    carve_and_annotate_splat_object,
+    estimate_floor_elevation_grid,
+    extract_tactile_polylines,
+    fuse_multiview_clusters,
+    lift_view_masks,
+    parse_vlm_grounding_json,
+    plan_medial_cameras,
+)
+from arena_assets.semantic.lint import lint_file
+from arena_assets.semantic.taxonomy import load_spec
+
+
+def _write_synthetic_colored_splat_usda(bundle_dir: Path, name: str) -> Path:
+    """Author a minimal USD 3DGS bundle with SH-0 RGB colors (a red foreground bench + beige floor)."""
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    usd_path = bundle_dir / f"{name}.usda"
+    stage = Usd.Stage.CreateNew(str(usd_path))
+    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+    UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+
+    root = UsdGeom.Xform.Define(stage, f"/{name}")
+    stage.SetDefaultPrim(root.GetPrim())
+    pf = UsdVol.ParticleField3DGaussianSplat.Define(stage, f"/{name}/gaussians")
+    prim = pf.GetPrim()
+
+    rng = np.random.default_rng(42)
+    # 120 bench Gaussians around (1.5, 0.0, 0.25) in bright red-brown
+    gx = rng.uniform(1.15, 1.85, size=120)
+    gy = rng.uniform(-0.75, 0.75, size=120)
+    gz = rng.uniform(0.08, 0.48, size=120)
+    bench_pts = np.column_stack([gx, gy, gz]).astype(np.float32)
+
+    # 160 floor Gaussians around z=0 in warm beige
+    fx = rng.uniform(-1.0, 3.0, size=160)
+    fy = rng.uniform(-2.0, 2.0, size=160)
+    fz = rng.uniform(-0.02, 0.01, size=160)
+    floor_pts = np.column_stack([fx, fy, fz]).astype(np.float32)
+
+    pts = np.vstack([bench_pts, floor_pts])
+    n_tot = len(pts)
+
+    rgbs = np.empty((n_tot, 3), dtype=np.float32)
+    rgbs[:120] = np.array([0.85, 0.22, 0.15], dtype=np.float32)
+    rgbs[120:] = np.array([0.76, 0.74, 0.68], dtype=np.float32)
+    sh0 = (rgbs - 0.5) / cg_gaussians.SH_C0
+
+    pos_api = UsdVol.ParticleFieldPositionAttributeAPI.Apply(prim)
+    pos_api.CreatePositionsAttr(Vt.Vec3fArray([Gf.Vec3f(float(p[0]), float(p[1]), float(p[2])) for p in pts]))
+
+    ori_api = UsdVol.ParticleFieldOrientationAttributeAPI.Apply(prim)
+    ori_api.CreateOrientationsAttr(Vt.QuatfArray([Gf.Quatf(1.0, 0.0, 0.0, 0.0) for _ in range(n_tot)]))
+
+    scl_api = UsdVol.ParticleFieldScaleAttributeAPI.Apply(prim)
+    scl_api.CreateScalesAttr(Vt.Vec3fArray([Gf.Vec3f(0.08, 0.08, 0.06) for _ in range(n_tot)]))
+
+    opa_api = UsdVol.ParticleFieldOpacityAttributeAPI.Apply(prim)
+    opa_api.CreateOpacitiesAttr(Vt.FloatArray([0.92] * n_tot))
+
+    sh_api = UsdVol.ParticleFieldSphericalHarmonicsAttributeAPI.Apply(prim)
+    sh_api.CreateRadianceSphericalHarmonicsDegreeAttr(0)
+    sh_api.CreateRadianceSphericalHarmonicsCoefficientsAttr(
+        Vt.Vec3fArray([Gf.Vec3f(float(c[0]), float(c[1]), float(c[2])) for c in sh0])
+    )
+
+    stage.GetRootLayer().Save()
+    return usd_path
+
+
+def test_sh0_rgb_render_and_transmittance_mask_lifting(tmp_path: Path) -> None:
+    bundle = tmp_path / "scene_bundle"
+    _write_synthetic_colored_splat_usda(bundle, "synthetic_hall")
+
+    gset = cg_gaussians.load(bundle, "synthetic_hall", with_rgb=True)
+    assert len(gset) == 280
+    assert gset.rgbs is not None
+    assert np.allclose(gset.rgbs[0], [0.85, 0.22, 0.15], atol=1e-3)
+    assert np.allclose(gset.rgbs[200], [0.76, 0.74, 0.68], atol=1e-3)
+
+    scene = cg_render.GpuGaussianScene(gset)
+    cam = cg_cameras.level(np.array([0.0, 0.0, 0.85]), np.array([0.92, 0.0, -0.38]), 96, 1.2)
+    view = scene.render_rgbd_id(cam, max_depth=10.0)
+    assert view.rgb.shape == (96, 96, 3)
+    assert view.median.shape == (96, 96)
+    assert view.top_gaussian_id.shape == (96, 96)
+
+    # Pixels whose dominant Gaussian belongs to the red foreground bench [:120] should render reddish
+    fg_px = (view.top_gaussian_id >= 0) & (view.top_gaussian_id < 120)
+    assert int(fg_px.sum()) >= 15
+    assert float(view.rgb[fg_px, 0].mean()) > float(view.rgb[fg_px, 2].mean()) + 0.25
+
+    # Lift the 2D foreground mask onto 3D Gaussians and verify foreground attribution dominates floor Gaussians
+    scores, vis = scene.lift_2d_masks_np(cam, fg_px.astype(np.float32)[None, :, :], max_depth=10.0)
+    assert scores.shape == (280, 1)
+    assert vis.shape == (280,)
+    assert float(scores[:120, 0].sum()) > 4.0 * float(scores[120:, 0].sum())
+
+    # Verify top-down orthographic RGB+Alpha tile rendering
+    ortho_rgb, ortho_a = cg_render.render_ortho_tile_rgb(
+        gset.means,
+        gset.covariances,
+        gset.opacities,
+        gset.rgbs,
+        x0=0.5,
+        x1=2.5,
+        y0=-1.0,
+        y1=1.0,
+        pixel_m=0.05,
+    )
+    assert ortho_rgb.shape == (40, 40, 3)
+    assert ortho_a.shape == (40, 40)
+    assert float(ortho_a.max()) > 0.5
+
+
+def test_four_rib_gabor_tactile_extraction_rejects_dark_ladder_and_grout_seams() -> None:
+    # 520 x 320 @ 2 cm/px = 10.4 m (N-S) x 6.4 m (E-W) corridor floor
+    h, w = 520, 320
+    rgb = np.full((h, w, 3), 152, dtype=np.uint8)
+
+    # 1) 0.60 m (30 px) stone tile grid with sharp 2 px dark grout seams
+    for r in range(0, h, 30):
+        rgb[r : min(h, r + 2), :] = 126
+    for c in range(0, w, 30):
+        rgb[:, c : min(w, c + 2)] = 126
+
+    # 2) 1.20 m (60 px) dark striped decorative granite ladder band at x = 110..170:
+    #    0.60 m (30 px) dark striped blocks separated by 0.30 m (15 px) horizontal beige gaps!
+    for r0 in range(10, h - 30, 45):
+        for dc in range(0, 60, 5):
+            rgb[r0 : r0 + 30, 110 + dc : 110 + dc + 3] = 92
+            rgb[r0 : r0 + 30, 110 + dc + 3 : 110 + dc + 5] = 136
+
+    # 3) Real 0.30 m (15 px) 4-rib metallic tactile spine:
+    #    - Runs N-S along x = 200 (30 px = 0.60 m right of dark band) from row 210 to row 495 (5.7 m)
+    #    - Turns 90 deg West along row = 202 across the dark band from col 55 to col 200 (2.9 m)
+    #    - Continues N-S along col = 55 from row 25 to row 202 (3.54 m)
+    rib_offsets = (-6, -2, 2, 6)
+    for off in rib_offsets:
+        # Right N-S leg
+        rgb[205:495, 200 + off] = 176
+        rgb[205:495, 200 + off + 1] = 116
+        # 90-deg E-W crossing leg right through a 0.30 m gap of the dark band (rows 195..210)
+        rgb[202 + off, 55:203] = 176
+        rgb[202 + off + 1, 55:203] = 116
+        # Upper-left N-S leg
+        rgb[25:203, 55 + off] = 176
+        rgb[25:203, 55 + off + 1] = 116
+
+    valid = np.ones((h, w), dtype=bool)
+    valid[:8, :] = False
+    valid[-8:, :] = False
+    valid[:, :8] = False
+    valid[:, -8:] = False
+
+    paths = extract_tactile_polylines(
+        rgb,
+        valid,
+        x_min=0.0,
+        y_max=h * 0.02,
+        config=TactileConfig(min_spine_length_m=2.2, min_backbone_length_m=3.5),
+    )
+    assert len(paths) >= 1
+    total_len = sum(p.length_m for p in paths)
+    # True total path length is ~5.7 + 2.9 + 3.5 = 12.1 m (no explosion of 50 m bogus dark-band rungs!)
+    assert 8.5 <= total_len <= 16.5
+
+    # Verify zero bogus East-West segments inside the southern empty dark-band ladder region (y_world < 5.0 m, x_world in [2.2, 3.4])
+    for poly in paths:
+        for i in range(len(poly.path) - 1):
+            p0, p1 = poly.path[i], poly.path[i + 1]
+            dx, dy = abs(p1[0] - p0[0]), abs(p1[1] - p0[1])
+            mid_y = 0.5 * (p0[1] + p1[1])
+            if dx > dy and mid_y < 5.2:
+                raise AssertionError(f"False horizontal dark-band rung detected at y={mid_y:.2f}: {p0}->{p1}")
+
+
+def test_floor_elevation_medial_cameras_and_multiview_3d_cluster_fusion() -> None:
+    rng = np.random.default_rng(7)
+    # Sloped corridor floor z = 0.05 * x over x in [0, 10], y in [-2, 2]
+    fx = rng.uniform(0.0, 10.0, size=1500)
+    fy = rng.uniform(-2.0, 2.0, size=1500)
+    fz = 0.05 * fx + rng.normal(0.0, 0.005, size=1500)
+    floor_pts = np.column_stack([fx, fy, fz])
+
+    # Object 1: Discrete bench at (4.0, 0.6), z_floor = 0.20, height ~0.48 m
+    b_pts = np.column_stack(
+        [
+            rng.uniform(3.3, 4.7, size=90),
+            rng.uniform(0.35, 0.85, size=90),
+            0.20 + rng.uniform(0.08, 0.48, size=90),
+        ]
+    )
+    # Object 2: Floor-to-ceiling structural column at (7.0, -0.5), z_floor = 0.35, height 0.05..2.85 m
+    c_pts = np.column_stack(
+        [
+            rng.uniform(6.7, 7.3, size=360),
+            rng.uniform(-0.8, -0.2, size=360),
+            0.35 + rng.uniform(0.05, 2.85, size=360),
+        ]
+    )
+    all_pts = np.vstack([floor_pts, b_pts, c_pts]).astype(np.float32)
+
+    fgrid = estimate_floor_elevation_grid(all_pts, bounds_xy=(0.0, -2.0, 10.0, 2.0), cell_m=0.5)
+    z_est = fgrid.lookup(np.array([[4.0, 0.6], [7.0, -0.5]]))
+    assert np.allclose(z_est, [0.20, 0.35], atol=0.09)
+
+    cams = plan_medial_cameras(fgrid.walk_mask, fgrid.x0, fgrid.y0, fgrid.cell_m, fgrid, spacing_m=3.5, image_size=64)
+    assert len(cams) >= 4
+
+    n_all = len(all_pts)
+    covs = np.broadcast_to((np.eye(3, dtype=np.float32) * 0.003), (n_all, 3, 3)).copy()
+    opas = np.full(n_all, 0.9, dtype=np.float32)
+    rgbs = np.full((n_all, 3), 0.6, dtype=np.float32)
+    gset = cg_gaussians.GaussianSet(means=all_pts, covariances=covs, opacities=opas, rgbs=rgbs)
+    scene = cg_render.GpuGaussianScene(gset)
+
+    # Render from 3 distinct viewpoints looking toward x=4..7 and lift 2D masks for bench & column
+    obs_all = []
+    vis_tot = np.zeros(n_all, dtype=np.float32)
+    floor_per_g = fgrid.lookup(all_pts[:, :2])
+    emb_bench = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    emb_col = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+
+    view_poses = [
+        (np.array([1.8, -0.6, 1.4]), np.array([0.92, 0.25, -0.28])),
+        (np.array([2.2, 1.1, 1.4]), np.array([0.92, -0.20, -0.30])),
+        (np.array([5.4, 0.9, 1.5]), np.array([-0.75, -0.20, -0.45])),
+        (np.array([4.8, -0.8, 1.5]), np.array([0.88, 0.12, -0.20])),
+    ]
+    for vi, (pos, fwd) in enumerate(view_poses):
+        cam = cg_cameras.level(pos, fwd, 80, 1.3)
+        rv = scene.render_rgbd_id(cam, max_depth=12.0)
+        m_bench = ((rv.top_gaussian_id >= 1500) & (rv.top_gaussian_id < 1590)).astype(np.float32)
+        m_col = (rv.top_gaussian_id >= 1590).astype(np.float32)
+        obs_v, vis_v = lift_view_masks(
+            scene,
+            gset,
+            cam,
+            np.stack([m_bench, m_col], axis=0),
+            labels=["wooden_bench", "pillar"],
+            scores=[0.9, 0.85],
+            embeddings=np.stack([emb_bench, emb_col], axis=0),
+            view_id=f"v{vi}",
+            spot_idx=vi,
+            floor_z_per_gaussian=floor_per_g,
+        )
+        vis_tot += vis_v
+        obs_all.extend(obs_v)
+
+    clusters = fuse_multiview_clusters(
+        gset,
+        vis_tot,
+        obs_all,
+        floor_z_per_gaussian=floor_per_g,
+        config=ClusterConfig(min_views=2, min_gaussians=20, min_ceiling_column_gaussians=40),
+    )
+    by_lbl = {c.label: c for c in clusters}
+    assert "wooden_bench" in by_lbl
+    assert not by_lbl["wooden_bench"].reaches_ceiling
+    assert max(by_lbl["wooden_bench"].width, by_lbl["wooden_bench"].depth) > 1.0
+    if "pillar" in by_lbl:
+        assert by_lbl["pillar"].reaches_ceiling
+
+
+def test_vlm_grounding_reconciliation_and_carved_asa_bundle_lint(tmp_path: Path) -> None:
+    dark_img = np.full((32, 32, 3), 24, dtype=np.uint8)
+    brightened = auto_brighten_rgb(dark_img)
+    assert float(brightened.mean()) > float(dark_img.mean()) * 1.8
+
+    # Dark elongated bench mis-labeled as "potted_plant" by a raw prompt is deterministically reconciled to kind::bench / gathering_area
+    bench_cand = SegmentedObject3D(
+        cand_id="cand_001",
+        num_views=4,
+        num_masks=4,
+        gaussian_ids=np.arange(120, dtype=np.int64),
+        label="wooden_bench",
+        label_votes={"wooden_bench": 3.4},
+        cx=1.5,
+        cy=0.0,
+        z_floor=0.0,
+        z_min_rel=0.05,
+        z_max_rel=0.48,
+        width=0.55,
+        depth=1.45,
+        height=0.48,
+        yaw=0.0,
+        reaches_ceiling=False,
+        upper_column_gaussians=0,
+    )
+    raw_json = """```json
+    {"is_discrete_object": true, "label": "potted_plant", "desc": "Long wooden concourse seating bench.",
+     "asa_kind": "plant", "asa_mount": "floor", "asa_hoi": [], "asa_color": ["brown"], "asa_material": ["wood"],
+     "demand_class": "inert", "demand_why": "seating bench"}
+    ```"""
+    sem = parse_vlm_grounding_json(raw_json, bench_cand)
+    assert sem.is_discrete_object
+    assert sem.asa_kind == "bench"
+    assert sem.demand_class == "gathering_area"
+    assert "sit" in sem.asa_hoi
+
+    # Ceiling-reaching structural column is rejected deterministically
+    col_cand = SegmentedObject3D(
+        cand_id="cand_002",
+        num_views=3,
+        num_masks=3,
+        gaussian_ids=np.arange(80, dtype=np.int64),
+        label="pillar",
+        label_votes={"pillar": 2.5},
+        cx=5.0,
+        cy=0.0,
+        z_floor=0.0,
+        z_min_rel=0.02,
+        z_max_rel=2.85,
+        width=0.65,
+        depth=0.65,
+        height=2.85,
+        yaw=0.0,
+        reaches_ceiling=True,
+        upper_column_gaussians=220,
+    )
+    col_sem = parse_vlm_grounding_json('{"is_discrete_object": true, "label": "cabinet", "asa_kind": "cabinet"}', col_cand)
+    assert not col_sem.is_discrete_object
+
+    # Carve synthetic 3DGS bench bundle and verify 0 ASA lint findings!
+    src_bundle = tmp_path / "src_scan"
+    src_usd = _write_synthetic_colored_splat_usda(src_bundle, "hall_scan")
+    out_objects = tmp_path / "assets" / "Common" / "Object"
+    carved = carve_and_annotate_splat_object(src_usd, out_objects, bench_cand, sem, index=1)
+    assert carved.kept_gaussians >= 80
+    assert carved.collider_triangles == 12
+    ann_file = carved.bundle_dir / ANNOTATION_NAME
+    assert ann_file.is_file()
+    assert lint_file(ann_file, load_spec()) == []

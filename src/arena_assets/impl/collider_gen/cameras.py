@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import attrs
 import numpy as np
-from scipy import ndimage
 
 from arena_assets.impl.collider_gen.grid import Domain
 from arena_assets.impl.collider_gen.options import Options
@@ -84,6 +83,8 @@ def inside(free: np.ndarray, origin: np.ndarray, voxel: float, domain: Domain, o
 
 def _roomy_spots(free: np.ndarray, origin: np.ndarray, voxel: float, domain: Domain) -> np.ndarray:
     """Points at RING_HEIGHTS over the domain, in free space reachable from the grid border and CLEARANCE away from anything solid."""
+    from scipy import ndimage
+
     pieces = np.zeros(free.shape, np.int32)
     ndimage.label(free, output=pieces)
     border = np.unique(np.concatenate([pieces[0].ravel(), pieces[-1].ravel(), pieces[:, 0].ravel(), pieces[:, -1].ravel(), pieces[..., 0].ravel(), pieces[..., -1].ravel()]))
