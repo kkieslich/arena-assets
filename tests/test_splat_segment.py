@@ -467,3 +467,257 @@ def test_watertight_wall_protrusion_flattening() -> None:
     wall_row = 150 - 1 - round((0.0 - (-0.5)) / 0.05)
     assert not bool(mask[bench_row, bench_col])
     assert bool(mask[wall_row, bench_col])
+
+
+def test_dynamic_asa_vocab_31_kinds_and_table_demand_neutrality() -> None:
+    from arena_assets.impl.splat_segment.grounding import (
+        VALID_ASA_KINDS,
+        asa_object_vocabulary,
+    )
+
+    kinds, domains, mounts, hois, colors, materials = asa_object_vocabulary()
+    assert kinds == VALID_ASA_KINDS
+    assert len(kinds) >= 31
+    for required in ("cookware", "food", "tableware", "bench", "dispenser"):
+        assert required in kinds
+    assert "common" in domains
+    assert "floor" in mounts
+    assert "sit" in hois
+    assert "gray" in colors
+    assert "wood" in materials
+
+    cand = SegmentedObject3D(
+        cand_id="cand_tbl",
+        num_views=3,
+        num_masks=3,
+        gaussian_ids=np.arange(40, dtype=np.int64),
+        label="coffee_table",
+        label_votes={"coffee_table": 2.0},
+        cx=1.0,
+        cy=1.0,
+        z_floor=0.0,
+        z_min_rel=0.02,
+        z_max_rel=0.45,
+        width=0.9,
+        depth=0.6,
+        height=0.45,
+        yaw=0.0,
+        reaches_ceiling=False,
+        upper_column_gaussians=0,
+    )
+    coffee = parse_vlm_grounding_json(
+        '{"is_discrete_object": true, "label": "coffee_table", "asa_kind": "table", "demand_class": "inert"}',
+        cand,
+    )
+    assert coffee.asa_kind == "table"
+    assert coffee.demand_class == "inert"
+
+    study = parse_vlm_grounding_json(
+        '{"is_discrete_object": true, "label": "study_table", "asa_kind": "table", "demand_class": "desk"}',
+        cand,
+    )
+    assert study.asa_kind == "table"
+    assert study.demand_class == "desk"
+
+
+def test_background_splat_subtraction_preserves_floor_and_breaks_hardlinks(tmp_path: Path) -> None:
+    import os
+    import shutil
+
+    from arena_assets.impl import collider
+    from arena_assets.impl.splat_segment import (
+        CarvedBox3D,
+        subtract_carved_obbs_from_background_bundle,
+    )
+
+    src_dir = tmp_path / "source_scan"
+    src_dir.mkdir(parents=True)
+    usdc_src = src_dir / "room_scan.gaussians.usdc"
+    stage = Usd.Stage.CreateNew(str(usdc_src))
+    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+    UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+    stage.SetDefaultPrim(UsdGeom.Xform.Define(stage, "/Gaussians").GetPrim())
+    pf = UsdVol.ParticleField3DGaussianSplat.Define(stage, "/Gaussians/Field_0")
+
+    floor_pts = np.array([[0.0, 0.0, 0.01], [0.2, -0.1, 0.03]], dtype=np.float32)
+    obj_pts = np.array([[0.0, 0.0, 0.35], [0.1, 0.1, 0.65]], dtype=np.float32)
+    wall_pts = np.array([[3.0, 3.0, 1.20], [3.2, 3.0, 1.50]], dtype=np.float32)
+    all_pts = np.concatenate([floor_pts, obj_pts, wall_pts], axis=0)
+    n_pts = len(all_pts)
+
+    pf.CreatePositionsAttr(Vt.Vec3fArray.FromNumpy(all_pts))
+    pf.CreateScalesAttr(Vt.Vec3fArray.FromNumpy(np.full((n_pts, 3), 0.02, dtype=np.float32)))
+    pf.CreateOpacitiesAttr(Vt.FloatArray.FromNumpy(np.full(n_pts, 0.9, dtype=np.float32)))
+    pf.CreateOrientationsAttr(Vt.QuatfArray([Gf.Quatf(1.0, 0.0, 0.0, 0.0) for _ in range(n_pts)]))
+    pf.CreateRadianceSphericalHarmonicsDegreeAttr(0)
+    pf.CreateRadianceSphericalHarmonicsCoefficientsAttr(Vt.Vec3fArray.FromNumpy(np.zeros((n_pts, 3), dtype=np.float32)))
+    stage.GetRootLayer().Save()
+
+    usda_src = src_dir / "room_scan.usda"
+    w_stage = Usd.Stage.CreateNew(str(usda_src))
+    UsdGeom.SetStageUpAxis(w_stage, UsdGeom.Tokens.z)
+    UsdGeom.SetStageMetersPerUnit(w_stage, 1.0)
+    w_stage.SetDefaultPrim(UsdGeom.Xform.Define(w_stage, "/room_scan").GetPrim())
+    body = UsdGeom.Xform.Define(w_stage, "/room_scan/splat")
+    body.GetPrim().GetReferences().AddReference("./room_scan.gaussians.usdc")
+    w_stage.GetRootLayer().Save()
+
+    c_verts = np.array(
+        [
+            [-1.0, -1.0, 0.0],
+            [1.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [-0.2, -0.2, 0.4],
+            [0.2, -0.2, 0.4],
+            [0.0, 0.2, 0.7],
+        ],
+        dtype=np.float32,
+    )
+    c_tris = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.int32)
+    collider.bake(src_dir, "room_scan", c_verts, c_tris)
+    src_col_bytes = (src_dir / "room_scan.collider.obj").read_bytes()
+    src_usdc_bytes = usdc_src.read_bytes()
+
+    derived_dir = tmp_path / "derived_scan"
+    derived_dir.mkdir(parents=True)
+    for item in src_dir.iterdir():
+        if item.is_file():
+            os.link(item, derived_dir / item.name)
+        elif item.is_dir():
+            shutil.copytree(item, derived_dir / item.name)
+
+    assert os.stat(src_dir / "room_scan.gaussians.usdc").st_nlink == 2
+
+    box = CarvedBox3D(name="bin_01", cx=0.0, cy=0.0, z_floor=0.0, width=0.6, depth=0.6, height=0.8, floor_keep_m=0.04)
+    rep = subtract_carved_obbs_from_background_bundle(derived_dir, "room_scan", [box])
+
+    assert rep.unlinked_files >= 3
+    assert os.stat(src_dir / "room_scan.gaussians.usdc").st_nlink == 1
+    assert usdc_src.read_bytes() == src_usdc_bytes
+    assert (src_dir / "room_scan.collider.obj").read_bytes() == src_col_bytes
+
+    assert rep.gaussians_before == 6
+    assert rep.gaussians_dropped == 2
+    assert rep.gaussians_kept == 4
+    assert rep.triangles_before == 2
+    assert rep.triangles_dropped == 1
+    assert rep.triangles_kept == 1
+
+
+def test_face_pos_y_orientation_and_splat_segment_cli(tmp_path: Path) -> None:
+    import json
+    import math
+
+    import yaml
+    from typer.testing import CliRunner
+
+    from arena_assets.__main__ import app
+    from arena_assets.impl.splat_segment import (
+        WallChain2D,
+        choose_free_floor_face_quadrant,
+        orient_candidate_face_pos_y,
+    )
+    from arena_assets.utils.mesh_io import read_mesh
+
+    north_wall = WallChain2D(path=((-5.0, 2.0), (5.0, 2.0), (5.0, -4.0), (-5.0, -4.0)), closed=True)
+    k = choose_free_floor_face_quadrant(cx=0.0, cy=1.65, width=1.8, depth=0.55, yaw=0.0, walls=[north_wall])
+    assert k == 2
+
+    bench_cand = SegmentedObject3D(
+        cand_id="cand_b",
+        num_views=3,
+        num_masks=3,
+        gaussian_ids=np.arange(50, dtype=np.int64),
+        label="bench",
+        label_votes={"bench": 3.0},
+        cx=0.0,
+        cy=1.65,
+        z_floor=0.0,
+        z_min_rel=0.02,
+        z_max_rel=0.5,
+        width=0.55,
+        depth=1.80,
+        height=0.5,
+        yaw=0.5 * math.pi,
+        reaches_ceiling=False,
+        upper_column_gaussians=0,
+    )
+    oriented = orient_candidate_face_pos_y(bench_cand, [north_wall])
+    assert oriented.width >= oriented.depth
+    assert math.cos(oriented.yaw) < -0.9
+
+    world_dir = tmp_path / "demo_world"
+    obj_root = world_dir / "assets" / "Common" / "Object"
+    src_scan_dir = obj_root / "demo_scan"
+    _ = _write_synthetic_colored_splat_usda(src_scan_dir, "demo_scan")
+
+    bench_sem = parse_vlm_grounding_json(
+        '{"is_discrete_object": true, "label": "wooden_bench", "asa_kind": "bench"}',
+        bench_cand,
+    )
+    src_bench_cand = SegmentedObject3D(
+        cand_id="cand_b2",
+        num_views=3,
+        num_masks=3,
+        gaussian_ids=np.arange(80, dtype=np.int64),
+        label="bench",
+        label_votes={"bench": 3.0},
+        cx=1.5,
+        cy=0.0,
+        z_floor=0.0,
+        z_min_rel=0.05,
+        z_max_rel=0.48,
+        width=0.55,
+        depth=1.45,
+        height=0.48,
+        yaw=0.0,
+        reaches_ceiling=False,
+        upper_column_gaussians=0,
+    )
+    carved = carve_and_annotate_splat_object(src_scan_dir / "demo_scan.usda", obj_root, src_bench_cand, bench_sem, index=1)
+    verts_before, _ = read_mesh(carved.bundle_dir / f"{carved.model_name}.collider.obj")
+
+    world_doc = {
+        "format": "arena-world/2",
+        "levels": [
+            {
+                "id": "0",
+                "walls": [
+                    {
+                        "path": [[-4.0, 4.0], [1.90, 4.0], [1.90, 0.80], [1.20, 0.80], [1.20, -0.80], [1.90, -0.80], [1.90, -4.0], [-4.0, -4.0]],
+                        "closed": True,
+                        "kind": "scan_boundary",
+                    }
+                ],
+                "objects": [
+                    {"name": "link_scan", "pose": [0.0, 0.0], "model": "demo_scan"},
+                    {"name": "wooden_bench_001", "pose": {"x": 1.5, "y": 0.0, "z": 0.0, "yaw": 0.0}, "model": carved.model_name},
+                ],
+            }
+        ],
+    }
+    (world_dir / "world.yaml").write_text(yaml.safe_dump(world_doc, sort_keys=False), encoding="utf-8")
+
+    cli = CliRunner()
+    help_res = cli.invoke(app, ["splat-segment", "--help"])
+    assert help_res.exit_code == 0
+    assert "--orient-faces" in help_res.stdout
+
+    out_world = tmp_path / "demo_world_out"
+    run_res = cli.invoke(app, ["splat-segment", str(world_dir), "--out-world", str(out_world), "--json"])
+    assert run_res.exit_code == 0, run_res.output
+    summary = json.loads(run_res.stdout.strip())
+    assert summary["carved_objects_found"] == 1
+    assert summary["rotated_face_objects"] == ["wooden_bench_001"]
+    assert summary["gaussians_dropped"] > 0
+    assert summary["flattened_bulges"] == 1
+
+    updated_doc = yaml.safe_load((out_world / "world.yaml").read_text(encoding="utf-8"))
+    new_yaw = float(updated_doc["levels"][0]["objects"][1]["pose"]["yaw"])
+    assert abs(new_yaw - 0.5 * math.pi) < 1e-3
+
+    verts_after, _ = read_mesh(out_world / "assets" / "Common" / "Object" / carved.model_name / f"{carved.model_name}.collider.obj")
+    c_new, s_new = math.cos(new_yaw), math.sin(new_yaw)
+    rot_world = np.array([[c_new, -s_new, 0.0], [s_new, c_new, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    world_verts_after = verts_after @ rot_world.T
+    assert np.allclose(np.sort(verts_before, axis=0), np.sort(world_verts_after, axis=0), atol=1e-4)

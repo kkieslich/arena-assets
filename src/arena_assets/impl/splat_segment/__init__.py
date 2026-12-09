@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+from arena_assets.impl.splat_segment.background import (
+    BackgroundSubtractReport,
+    CarvedBox3D,
+    break_bundle_hardlinks,
+    subtract_carved_boxes_from_points,
+    subtract_carved_obbs_from_background_bundle,
+)
 from arena_assets.impl.splat_segment.cameras import (
     FloorElevationGrid,
     PlannedCamera,
@@ -10,12 +17,17 @@ from arena_assets.impl.splat_segment.cameras import (
 )
 from arena_assets.impl.splat_segment.grounding import (
     CarvedBundleResult,
+    FloorFreeFn,
     GroundedSemantics,
     VlmGroundingFn,
+    asa_object_vocabulary,
     auto_brighten_rgb,
     build_asa_tags,
     carve_and_annotate_splat_object,
+    choose_free_floor_face_quadrant,
+    orient_candidate_face_pos_y,
     parse_vlm_grounding_json,
+    rotate_carved_bundle_quadrant,
     sanitize_slug,
     world_to_bundle_transform,
 )
@@ -26,6 +38,12 @@ from arena_assets.impl.splat_segment.lifting import (
     fuse_multiview_clusters,
     lift_view_masks,
     oriented_bbox_2d,
+)
+from arena_assets.impl.splat_segment.pipeline import (
+    SplatSegmentConfig,
+    SplatSegmentSummary,
+    run_splat_world_pipeline,
+    segment_multiview_and_carve,
 )
 from arena_assets.impl.splat_segment.tactile import (
     TactileConfig,
@@ -45,23 +63,31 @@ from arena_assets.impl.splat_segment.walls import (
 )
 
 __all__ = [
+    "BackgroundSubtractReport",
+    "CarvedBox3D",
     "CarvedBundleResult",
     "CarvedFootprint2D",
     "ClusterConfig",
     "FloorElevationGrid",
+    "FloorFreeFn",
     "GroundedSemantics",
     "MaskObservation2D",
     "PlannedCamera",
     "Point2D",
     "SegmentedObject3D",
+    "SplatSegmentConfig",
+    "SplatSegmentSummary",
     "TactileConfig",
     "TactilePolyline",
     "VlmGroundingFn",
     "WallChain2D",
     "WallFlattenReport",
+    "asa_object_vocabulary",
     "auto_brighten_rgb",
+    "break_bundle_hardlinks",
     "build_asa_tags",
     "carve_and_annotate_splat_object",
+    "choose_free_floor_face_quadrant",
     "clip_segment_outside_obb",
     "compute_tactile_rib_response",
     "estimate_floor_elevation_grid",
@@ -69,11 +95,17 @@ __all__ = [
     "flatten_carved_wall_protrusions",
     "fuse_multiview_clusters",
     "lift_view_masks",
+    "orient_candidate_face_pos_y",
     "oriented_bbox_2d",
     "parse_vlm_grounding_json",
     "plan_medial_cameras",
     "point_in_obb",
     "rasterize_wall_strokes_mask",
+    "rotate_carved_bundle_quadrant",
+    "run_splat_world_pipeline",
     "sanitize_slug",
+    "segment_multiview_and_carve",
+    "subtract_carved_boxes_from_points",
+    "subtract_carved_obbs_from_background_bundle",
     "world_to_bundle_transform",
 ]
