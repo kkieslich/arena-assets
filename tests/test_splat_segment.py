@@ -607,6 +607,7 @@ def test_background_splat_subtraction_preserves_floor_and_breaks_hardlinks(tmp_p
 def test_face_pos_y_orientation_and_splat_segment_cli(tmp_path: Path) -> None:
     import json
     import math
+    import re
 
     import yaml
     from typer.testing import CliRunner
@@ -699,12 +700,14 @@ def test_face_pos_y_orientation_and_splat_segment_cli(tmp_path: Path) -> None:
     (world_dir / "world.yaml").write_text(yaml.safe_dump(world_doc, sort_keys=False), encoding="utf-8")
 
     cli = CliRunner()
-    help_res = cli.invoke(app, ["splat-segment", "--help"])
+    no_color_env = {"NO_COLOR": "1", "TERM": "dumb"}
+    help_res = cli.invoke(app, ["splat-segment", "--help"], env=no_color_env)
     assert help_res.exit_code == 0
-    assert "--orient-faces" in help_res.stdout
+    clean_help = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", help_res.stdout)
+    assert "--orient-faces" in clean_help
 
     out_world = tmp_path / "demo_world_out"
-    run_res = cli.invoke(app, ["splat-segment", str(world_dir), "--out-world", str(out_world), "--json"])
+    run_res = cli.invoke(app, ["splat-segment", str(world_dir), "--out-world", str(out_world), "--json"], env=no_color_env)
     assert run_res.exit_code == 0, run_res.output
     summary = json.loads(run_res.stdout.strip())
     assert summary["carved_objects_found"] == 1
