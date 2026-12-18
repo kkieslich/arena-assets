@@ -182,6 +182,7 @@ def test_vlm_endpoint_must_be_local() -> None:
 
 class _ChatHandler(http.server.BaseHTTPRequestHandler):
     seen: list[dict[str, object]] = []
+    as_reasoning = False
 
     def log_message(self, *args: object) -> None:
         pass
@@ -200,12 +201,15 @@ class _ChatHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         type(self).seen.append({"path": self.path, "auth": self.headers.get("Authorization"), "body": body})
-        self._reply({"choices": [{"message": {"content": '```json\n{"is_discrete_object": true, "label": "trash_bin", "asa_kind": "bin"}\n```'}}]})
+        text = '```json\n{"is_discrete_object": true, "label": "trash_bin", "asa_kind": "bin"}\n```'
+        message = {"content": None, "reasoning_content": text} if type(self).as_reasoning else {"content": text}
+        self._reply({"choices": [{"message": message}]})
 
 
 @pytest.fixture
 def chat_server() -> Iterator[str]:
     _ChatHandler.seen = []
+    _ChatHandler.as_reasoning = False
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ChatHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -228,6 +232,11 @@ def test_openai_chat_client_sends_images_to_local_server(chat_server: str) -> No
     content = body["messages"][1]["content"]
     assert content[0]["image_url"]["url"].startswith("data:image/jpeg;base64,")
     assert content[-1] == {"type": "text", "text": "user text"}
+
+    # A server with a reasoning parser on a non-reasoning model answers in `reasoning_content`: an error, not "no object"
+    _ChatHandler.as_reasoning = True
+    with pytest.raises(EndpointError, match="without a reasoning parser"):
+        vlm.complete("system text", "user text", [])
 
 
 # -- reconciliation ----------------------------------------------------------------------------------------------------
