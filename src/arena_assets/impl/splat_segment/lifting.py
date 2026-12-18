@@ -25,6 +25,8 @@ class MaskObservation2D:
     embedding: np.ndarray
     gaussian_ids: np.ndarray
     gaussian_weights: np.ndarray
+    mask_index: int = -1
+    """Index of the mask in the view's ``masks_2d`` this observation was lifted from."""
 
 
 @attrs.frozen
@@ -39,11 +41,15 @@ class ClusterConfig:
     min_cosine_sim: float = 0.60
     max_centroid_dist_m: float = 1.85
     min_gaussians: int = 30
+    min_core_gaussians: int | None = None
+    """Gaussians a candidate keeps after floater pruning (``None``: ``min_gaussians``)."""
     min_vis_ratio: float = 0.18
     min_accum_weight: float = 0.15
     max_object_span_m: float = 5.2
     ceiling_band_m: tuple[float, float] = (2.25, 2.95)
     min_ceiling_column_gaussians: int = 100
+    min_ceiling_mid_gaussians: int | None = None
+    """Gaussians between 1.2 m and the ceiling band a ceiling-reaching footprint needs (``None``: ``min_ceiling_column_gaussians``)."""
 
 
 @attrs.frozen
@@ -67,6 +73,8 @@ class SegmentedObject3D:
     yaw: float
     reaches_ceiling: bool
     upper_column_gaussians: int
+    member_ids: tuple[int, ...] = ()
+    """Indices of the fused ``MaskObservation2D`` observations, for fetching the views that saw the object."""
 
 
 def oriented_bbox_2d(pts_xy: np.ndarray) -> tuple[float, float, float, float, float]:
@@ -117,8 +125,18 @@ def lift_view_masks(
     floor_z_per_gaussian: np.ndarray | None = None,
     height_band_m: tuple[float, float] = (0.06, 2.50),
     max_depth: float = 18.0,
+    min_weight: float = 0.05,
+    min_visibility_share: float = 0.28,
+    min_gaussians: int = 8,
+    core_radius_m: float = 2.2,
+    min_core_gaussians: int = 6,
 ) -> tuple[list[MaskObservation2D], np.ndarray]:
-    """Lift M 2D masks from `camera` onto 3D Gaussians via exact transmittance weights."""
+    """Lift M 2D masks from `camera` onto 3D Gaussians via exact transmittance weights.
+
+    A Gaussian joins a mask when the mask holds at least ``min_weight`` of its transmittance weight in this view and at
+    least ``min_visibility_share`` of all its weight in this view; a mask keeps the Gaussians within ``core_radius_m`` of
+    their median, and is dropped below ``min_gaussians`` hits or ``min_core_gaussians`` kept.
+    """
     m_arr = np.asarray(masks_2d, dtype=np.float32)
     if m_arr.ndim == 2:
         m_arr = m_arr[None, :, :]
@@ -134,15 +152,15 @@ def lift_view_masks(
     emb_arr = np.asarray(embeddings, dtype=np.float32)
     for mi in range(m_arr.shape[0]):
         w_col = g_scores[:, mi]
-        hit = (w_col >= 0.05) & fg_band & (w_col >= 0.28 * vis_w)
+        hit = (w_col >= min_weight) & fg_band & (w_col >= min_visibility_share * vis_w)
         g_ids = np.flatnonzero(hit).astype(np.int64)
-        if len(g_ids) < 8:
+        if len(g_ids) < min_gaussians:
             continue
         g_w = w_col[hit].astype(np.float32)
         pts = gaussians.means[g_ids]
         med = np.median(pts, axis=0)
-        core = np.linalg.norm(pts - med[None, :], axis=1) <= 2.2
-        if int(core.sum()) < 6:
+        core = np.linalg.norm(pts - med[None, :], axis=1) <= core_radius_m
+        if int(core.sum()) < min_core_gaussians:
             continue
         emb = emb_arr[mi]
         emb_norm = float(np.linalg.norm(emb))
@@ -156,6 +174,7 @@ def lift_view_masks(
                 embedding=emb_unit.astype(np.float32),
                 gaussian_ids=g_ids[core],
                 gaussian_weights=g_w[core],
+                mask_index=mi,
             )
         )
     return obs, vis_w
@@ -305,7 +324,7 @@ def fuse_multiview_clusters(
         g_arr = np.asarray(kept_gids, dtype=np.int64)
         pts = gaussians.means[g_arr]
         pts, g_arr = _prune_3d_floaters(pts, g_arr, cfg.core_voxel_size_m)
-        if len(g_arr) < cfg.min_gaussians:
+        if len(g_arr) < (cfg.min_gaussians if cfg.min_core_gaussians is None else cfg.min_core_gaussians):
             continue
 
         cx, cy, w, d, yaw = oriented_bbox_2d(pts[:, :2])
@@ -323,7 +342,8 @@ def fuse_multiview_clusters(
         col_rel_z = rel_z_all[in_xy]
         upper_cnt = int(np.sum((col_rel_z >= cfg.ceiling_band_m[0]) & (col_rel_z <= cfg.ceiling_band_m[1])))
         mid_cnt = int(np.sum((col_rel_z >= 1.20) & (col_rel_z < cfg.ceiling_band_m[0])))
-        reaches_ceil = upper_cnt >= cfg.min_ceiling_column_gaussians and mid_cnt >= cfg.min_ceiling_column_gaussians and min(w, d) >= 0.35
+        min_mid = cfg.min_ceiling_column_gaussians if cfg.min_ceiling_mid_gaussians is None else cfg.min_ceiling_mid_gaussians
+        reaches_ceil = upper_cnt >= cfg.min_ceiling_column_gaussians and mid_cnt >= min_mid and min(w, d) >= 0.35
 
         votes: dict[str, float] = {}
         for m in member_ids:
@@ -352,6 +372,7 @@ def fuse_multiview_clusters(
                 yaw=round(yaw, 4),
                 reaches_ceiling=reaches_ceil,
                 upper_column_gaussians=upper_cnt,
+                member_ids=tuple(sorted(member_ids)),
             )
         )
 

@@ -274,6 +274,42 @@ arena-assets splat <export>.usdz ./assets/Common/Object/<name> --object --matrix
 
 Virtual cameras render depth images of the splat, in rings at robot sensor heights (0.3 and 1.0 m), on a dome above and, in a second pass, inside the free space found, for example under a table. A pixel sees the surface where the Gaussians along its ray have blocked half the light, which is where Isaac's lidar and depth cameras see it. The images are fused on a 1 cm voxel grid where the cameras vote, so thin, semi-transparent parts that only some rays see stay, and space no camera saw through stays solid. The collider stands 1 cm outside the surface, reaches down to the floor and is baked like an attached mesh; `annotation.yaml` records the settings under `collider_source:`. Running `splat` again builds it again, and `arena-assets collider <bundle> --remove` takes it out.
 
+#### Scan to world
+
+`arena-assets splat-segment SCAN --detect --out-world WORLD` turns a scan bundle into a world with its objects carved out and tagged, and its tactile guidance strips drawn. SCAN is a world directory as the scan pipeline writes it:
+
+- `world.yaml` with the level's `zones`, `walls` and, where there are any, `stairs`, `escalators` and `ramps`;
+- one object whose bundle under `assets/Common/Object/<model>/` holds the scan splat (`<model>.usda` over `<model>.gaussians.usdc`) and its collider mesh `<model>.collider.obj`. It is found by itself; `--scan-object NAME` names it when there are several.
+
+SCAN is never written to. WORLD is a copy of it with:
+
+- each object as its own bundle `assets/Common/Object/<label>_<nnn>/` (Gaussians, cropped collider, `annotation.yaml` with ASA tags), placed in `world.yaml` `objects:` facing open floor, and named in `kg.yaml` when there is one;
+- the 0.30 m tactile strips as `tactile_paths:` of the level;
+- the objects subtracted from the scan splat and its collider, and the walls flattened, as `splat-segment` does without `--detect`.
+
+`flowedit build WORLD` and `flowedit demand WORLD --propose` take it from there.
+
+The stages, each kept in the work directory (`--work-dir`, default `WORLD.detect` beside WORLD):
+
+1. Floor height under every point, from the collider mesh.
+2. A top-down 2 cm orthomosaic of the floor, and the tactile strips on it: a bank of four-rib filters, checked with SigLIP. `--no-tactile` skips them.
+3. Virtual cameras every 4.2 m (`--camera-spacing`) along the middle of the walkable floor, at eye height, looking four ways. In each view Grounding DINO finds facility furniture (`--classes`), SAM 2 cuts it out, and the cut-outs are lifted onto the Gaussians that show them. Cut-outs of the same thing from different views merge into one 3D candidate, kept when at least two views agree.
+4. A local vision-language model looks at up to three views and a top-down patch of each candidate, with its size and SigLIP's guesses, and names it or rejects it as part of the building. Its replies are kept in `grounding.json`.
+5. The accepted candidates are carved and placed, then the post-processing runs.
+
+`--resume` reuses the stages already in the work directory, as long as the scan and the detection options are the same; a changed VLM model only redoes stage 4. `report.json` lists what was found and rejected, and the time and peak GPU memory of every stage.
+
+It needs `pip install './src[detect]'` (torch, torchvision, transformers, scipy, scikit-image). The detection models download from Hugging Face on first use: `IDEA-Research/grounding-dino-base`, `facebook/sam2.1-hiera-large` and `google/siglip-base-patch16-384`, changed with `--detector-model`, `--segmenter-model` and `--embedder-model`. They run on the GPU when torch sees one (`--device`).
+
+The VLM is any OpenAI-compatible server at `LLM_API_ENDPOINT`, the variable Arena's `vllm` feature sets. `--vlm-model` names the model it serves (default `Qwen/Qwen2.5-VL-7B-Instruct`; through Arena's proxy the served name, for example `qwen`). The scan stays on this machine: an endpoint that is not on this machine or the private network is refused unless `--allow-remote-vlm` is given, and nothing falls back to a hosted service.
+
+On a GPU too small for the detection models and the VLM together, run in two steps: `--candidates-only` stops before the VLM, then start the VLM server and run again with `--resume`.
+
+```sh
+pip install './src[detect]'
+LLM_API_ENDPOINT=http://localhost:4000 arena-assets splat-segment ./scans/hall --detect --out-world ./worlds/hall --vlm-model qwen
+```
+
 ### Colliders
 
 An object's `annotation.yaml` may name a collider mesh under `collider:`. It replaces the object's collision in every model the bundle holds, while cameras, lidar and depth cameras keep seeing the visual model:
