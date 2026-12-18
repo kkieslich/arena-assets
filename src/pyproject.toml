@@ -40,6 +40,16 @@ collider = [
     "scipy>=1.15",
     "torch>=2.4",
 ]
+# splat-segment --detect
+detect = [
+    "scikit-image>=0.26",
+    "scipy>=1.15",
+    "torch>=2.4",
+    "torchvision>=0.19",
+    "transformers>=4.56",
+    "sentencepiece>=0.2",
+    "protobuf>=4",
+]
 
 [project.urls]
 Homepage = "https://github.com/voshch/arena-assets"

@@ -60,6 +60,11 @@ def asa_object_vocabulary(
 
 VALID_DEMAND_CLASSES: tuple[str, ...] = ("fountain", "counter", "desk", "chair", "bed", "gathering_area", "inert")
 
+CEILING_COLUMN_MIN_SPAN_M = 0.40
+"""A ceiling-reaching candidate at least this wide on both axes is a structural column unless its kind says otherwise."""
+CEILING_REACH_KINDS: frozenset[str] = frozenset({"sign", "safety", "dispenser", "bin"})
+"""Kinds that may stand directly under or against a ceiling-reaching column and are still objects."""
+
 _KIND_TO_DEFAULT_DEMAND: dict[str, str] = {
     "dispenser": "fountain",
     "counter": "counter",
@@ -102,6 +107,8 @@ class CarvedBundleResult:
     collider_mode: str
     tags: list[str]
     semantics: GroundedSemantics
+    pose: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+    """World pose ``(x, y, z, yaw)`` of the bundle frame: the object centre on its floor, ``Face.POS_Y`` turned to free floor."""
 
 
 VlmGroundingFn = Callable[[SegmentedObject3D, Sequence[np.ndarray]], GroundedSemantics | str]
@@ -166,14 +173,6 @@ def parse_vlm_grounding_json(
     spec: Spec | None = None,
 ) -> GroundedSemantics:
     """Parse and deterministically normalize VLM JSON output against ``asa.yaml`` and 3D metric geometry."""
-    if candidate.reaches_ceiling:
-        return GroundedSemantics(
-            is_discrete_object=False,
-            label="structural_column",
-            desc="Load-bearing floor-to-ceiling architectural column.",
-            asa_kind="structure",
-        )
-
     kinds, domains, mounts, hois, colors, materials = asa_object_vocabulary(spec)
 
     payload_raw: object = json.loads(_strip_json_fence(raw_text))
@@ -187,6 +186,16 @@ def parse_vlm_grounding_json(
 
     kind_raw = str(payload.get("asa_kind", "box")).strip().lower().removeprefix("kind::")
     asa_kind = kind_raw if kind_raw in kinds else "box"
+
+    # Gaussians continue up to the ceiling over the footprint: a pillar, unless the object is thin or a kind that stands
+    # against a pillar (a tall vending machine, a bin, a sign, a fire cabinet).
+    if candidate.reaches_ceiling and min(candidate.width, candidate.depth) >= CEILING_COLUMN_MIN_SPAN_M and asa_kind not in CEILING_REACH_KINDS:
+        return GroundedSemantics(
+            is_discrete_object=False,
+            label="structural_column",
+            desc="Load-bearing floor-to-ceiling architectural column.",
+            asa_kind="structure",
+        )
 
     span_xy = max(candidate.width, candidate.depth)
     if asa_kind == "plant" and span_xy >= 1.25 and candidate.height <= 0.68:
@@ -551,7 +560,7 @@ def carve_and_annotate_splat_object(
     crop = ObjectCrop(
         width=max(0.16, oriented.width),
         depth=max(0.16, oriented.depth),
-        height=max(0.16, oriented.height),
+        height=max(0.16, oriented.height, oriented.z_max_rel),
         floor=floor_margin_m,
     )
 
@@ -636,4 +645,5 @@ def carve_and_annotate_splat_object(
         collider_mode=collider_mode,
         tags=tags,
         semantics=semantics,
+        pose=(float(oriented.cx), float(oriented.cy), float(oriented.z_floor), float(oriented.yaw)),
     )
