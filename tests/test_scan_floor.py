@@ -13,7 +13,7 @@ pytest.importorskip("cv2")
 pytest.importorskip("scipy")
 pytest.importorskip("skimage")
 
-from arena_assets.impl.scan_floor import BOUNDARY, Flight, FloorOptions, Grid, WorldMesh, cut_flights, find_flights, grow_to_faces, outline_floor
+from arena_assets.impl.scan_floor import BOUNDARY, Flight, FloorOptions, Grid, WorldMesh, cut_flights, find_flights, grow, grow_to_faces, outline_floor
 from arena_assets.impl.splat_segment.walls import WallChain2D
 
 # A 4 x 3 m room: walls 2 m high on x = 0 and 4, y = 0 and 3, a 0.5 m pillar at (2, 1.5), a 0.2 m platform over
@@ -153,12 +153,23 @@ def test_a_zone_never_closes_round_a_post() -> None:
     assert grown.is_valid and grown.intersection(shapely.box(*post)).area < 0.01  # the post is 0.09 m²
 
 
-def test_a_footprint_on_floor_in_no_zone_joins_the_zone_it_reaches() -> None:
+@pytest.mark.parametrize("footprint", [(0.8, 1.5, 1.6, 2.5), (0.9, 1.5, 1.1, 1.7)], ids=["table", "plant"])
+def test_a_footprint_on_floor_in_no_zone_joins_the_zone_it_reaches(footprint: tuple[float, float, float, float]) -> None:
     inner = shapely.box(0.0, 0.0, 4.0, 3.0).buffer(-0.15, join_style="mitre")
     zone = shapely.difference(inner, shapely.box(1.0, 1.0, 2.0, 3.0))
-    footprint = shapely.box(0.8, 1.5, 1.6, 2.5)
-    growth = grow_to_faces([_ring(zone)], [_loop(inner)], _hall(), carved=footprint)
-    assert shapely.Polygon(growth.zones[0]).intersection(footprint).area == pytest.approx(footprint.area, abs=0.02)
+    carved = shapely.box(*footprint)
+    growth = grow_to_faces([_ring(zone)], [_loop(inner)], _hall(), carved=carved, only_within=carved.buffer(0.35))
+    assert shapely.Polygon(growth.zones[0]).intersection(carved).area == pytest.approx(carved.area, abs=0.005)
+
+
+def test_a_zone_keeps_what_of_a_part_closing_round_a_hole_leaves_it_a_ring() -> None:
+    # The part closes the notch from one side: a cut through the middle of the notch would miss it.
+    zone = shapely.difference(shapely.box(0.0, 0.0, 3.0, 3.0), shapely.box(1.0, 1.0, 3.0, 2.0))
+    part = shapely.box(3.0, 0.0, 3.3, 3.0)
+    grown = grow._ring_with(zone, part, FloorOptions())
+    assert isinstance(grown, shapely.Polygon) and not grown.interiors
+    assert grown.intersection(shapely.box(1.0, 1.0, 3.0, 2.0)).area < 1e-6
+    assert grown.intersection(part).area > 0.8 * part.area
 
 
 def test_other_walls_and_flights_stop_growth() -> None:

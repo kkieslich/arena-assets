@@ -281,7 +281,7 @@ def _grow_zones(
             pieces = [g for g in shapely.get_parts(shapely.set_precision(shapely.make_valid(grown), 1e-3)) if isinstance(g, shapely.Polygon)]
             if pieces:
                 main = max(pieces, key=lambda g: g.intersection(poly).area)
-                piece = _ring_with(poly, shapely.difference(main, poly), options.post_area)
+                piece = _ring_with(poly, shapely.difference(main, poly), options)
         if not isinstance(piece, shapely.Polygon) or piece.is_empty or piece.area <= poly.area + 1e-6:
             out.append(tuple((float(x), float(y)) for x, y in zone))
             added.append(0.0)
@@ -292,23 +292,34 @@ def _grow_zones(
     return tuple(out), tuple(added)
 
 
-def _ring_with(base: BaseGeometry, extra: BaseGeometry, min_area: float) -> BaseGeometry:
-    """``base`` (a ring) with the parts of ``extra`` added that leave it a ring: a part that would close round a hole
-    is split across the hole and its halves tried in turn; holes under ``min_area`` are precision noise and filled."""
+def _ring_with(base: BaseGeometry, extra: BaseGeometry, options: FloorOptions) -> BaseGeometry:
+    """``base`` (a ring) with what of ``extra`` leaves it a ring. A part that would close round a hole is split where
+    it meets the hole, along x and y, and the pieces tried in turn; a piece under a cell that still closes it goes.
+    Holes under ``options.post_area`` are posts the floor took in, and filled; a part that reaches ``base`` only
+    through another waits for it."""
+    cell_area = options.resolution**2
     out = base
-    todo = sorted((p for p in shapely.get_parts(extra) if p.area >= min_area), key=lambda p: -p.area)
+    todo = sorted(shapely.get_parts(extra), key=lambda p: -p.area)
+    waiting: list[BaseGeometry] = []
     while todo:
         part = todo.pop(0)
-        joined = shapely.set_precision(shapely.make_valid(shapely.union(out, part)), 1e-3)
+        joined = _join(out, part)
         if not isinstance(joined, shapely.Polygon):
+            waiting.append(part)
             continue
-        holes = [h for h in joined.interiors if shapely.Polygon(h).area >= min_area]
+        holes = [shapely.Polygon(h) for h in joined.interiors if shapely.Polygon(h).area >= options.post_area]
         if not holes:
             out = shapely.Polygon(joined.exterior)
+            todo = sorted(todo + waiting, key=lambda p: -p.area)
+            waiting = []
             continue
-        x = shapely.Polygon(holes[0]).representative_point().x
-        _, y0, _, y1 = part.bounds
-        halves = [h for h in shapely.get_parts(shapely.ops.split(part, shapely.LineString([(x, y0 - 1.0), (x, y1 + 1.0)]))) if h.area >= min_area]
-        if len(halves) > 1:
-            todo = sorted(todo + halves, key=lambda p: -p.area)
+        if part.area < cell_area:
+            continue
+        contact = shapely.intersection(part, holes[0].buffer(options.resolution + _NOTCH))
+        x, y = (part if contact.is_empty else contact).representative_point().coords[0]
+        x0, y0, x1, y1 = part.bounds
+        halves = shapely.get_parts(shapely.ops.split(part, shapely.LineString([(x, y0 - 1.0), (x, y1 + 1.0)])))
+        pieces = [q for h in halves for q in shapely.get_parts(shapely.ops.split(h, shapely.LineString([(x0 - 1.0, y), (x1 + 1.0, y)])))]
+        if len(pieces) > 1:
+            todo = sorted(todo + pieces, key=lambda p: -p.area)
     return out
