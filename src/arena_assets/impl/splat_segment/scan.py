@@ -1,14 +1,18 @@
-"""Read a 3DGS scan bundle for detection: one level's zones, walls, and flights from ``world.yaml``, the scan splat in the world frame, and top-down rasters of them."""
+"""Read a 3DGS scan bundle for detection: one level's floor, walls, and flights as Arena loads them, the scan splat in the world frame, and top-down rasters of them.
+
+The level geometry comes from ``arena_simulation_setup``'s ``WorldView``, so walls include stair and escalator sides
+and zone outlines, cut open at doors, exactly as the simulator builds them.
+"""
 
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
-from PIL import Image, ImageDraw
 
 from arena_assets.impl import collider
 from arena_assets.impl.collider_gen import gaussians as cg_gaussians
@@ -16,16 +20,18 @@ from arena_assets.impl.collider_gen.gaussians import GaussianSet
 from arena_assets.impl.splat_segment.walls import Point2D, WallChain2D
 from arena_assets.utils.mesh_io import read_mesh
 
-STEEP_RAMP_GRADE = 0.12
-"""A ramp steeper than this (rise over length) counts as a flight: no camera stands on it and no tactile strip is searched on it."""
+if TYPE_CHECKING:
+    from shapely.geometry.base import BaseGeometry
 
-_FLIGHT_KEYS = ("stairs", "escalators", "ramps")
-_AXIS_OF_MOUTH_SIDE: dict[str, tuple[float, float]] = {"-y": (0.0, 1.0), "+y": (0.0, -1.0), "-x": (1.0, 0.0), "+x": (-1.0, 0.0)}
+STEEP_RAMP_GRADE = 0.12
+"""A ramp steeper than this (rise over length) carries no tactile strip."""
+
+_FLIGHT_KEYS = ("ramps", "stairs", "escalators")
 
 
 @dataclass(frozen=True)
 class Flight:
-    """Footprint of one authored stair, escalator, or ramp half on the level."""
+    """Footprint of one stair, escalator, or ramp half on the level."""
 
     name: str
     kind: str
@@ -36,126 +42,174 @@ class Flight:
     @property
     def steep(self) -> bool:
         """Stairs and escalators always, ramps above ``STEEP_RAMP_GRADE``."""
-        if self.kind != "ramp":
+        if self.kind in ("stairs", "escalator"):
             return True
-        return self.length > 0.0 and abs(self.rise) / self.length > STEEP_RAMP_GRADE
+        return self.kind == "ramp" and self.length > 0.0 and self.rise / self.length > STEEP_RAMP_GRADE
 
 
 @dataclass(frozen=True)
 class ScanLevel:
-    """The parts of one ``world.yaml`` level that detection needs."""
+    """The parts of one level that detection needs."""
 
     zones: tuple[tuple[Point2D, ...], ...]
     walls: tuple[WallChain2D, ...]
+    """The level's authored wall paths."""
+    all_walls: tuple[tuple[Point2D, Point2D], ...]
+    """Every wall segment the simulator builds: paths, stair sides, and zone outlines, cut open at doors."""
     flights: tuple[Flight, ...]
-    objects: tuple[dict[str, object], ...]
+    objects: tuple[dict[str, Any], ...]
+    extent: tuple[float, float, float, float]
+    """``(x0, y0, x1, y1)`` of the zones and the flights with their landings."""
 
     def bounds(self) -> tuple[float, float, float, float]:
-        """``(x0, y0, x1, y1)`` of the zones, or of the walls when the level has no zones."""
-        pts = [p for ring in self.zones for p in ring] or [p for w in self.walls for p in w.path]
-        if not pts:
-            raise ValueError("level has neither zones nor walls to bound the scan")
-        xs = [p[0] for p in pts]
-        ys = [p[1] for p in pts]
-        return (min(xs), min(ys), max(xs), max(ys))
+        return self.extent
 
     def wall_segments(self) -> list[tuple[Point2D, Point2D]]:
-        """Every wall as straight 2D segments, closed rings closed."""
-        segs: list[tuple[Point2D, Point2D]] = []
-        for wall in self.walls:
-            pts = wall.path
-            if len(pts) < 2:
-                continue
-            segs.extend((pts[i], pts[i + 1]) for i in range(len(pts) - 1))
-            if wall.closed and pts[0] != pts[-1]:
-                segs.append((pts[-1], pts[0]))
-        return segs
+        return list(self.all_walls)
 
-    def long_wall_segments(self, min_span_m: float = 4.5) -> list[tuple[Point2D, Point2D]]:
-        """Segments of the wall chains spanning at least ``min_span_m``: the building shell rather than a furniture outline."""
-        long_walls = [w for w in self.walls if len(w.path) >= 2 and _span(w.path) >= min_span_m]
-        return ScanLevel(zones=(), walls=tuple(long_walls), flights=(), objects=()).wall_segments()
+    def floor(self) -> BaseGeometry:
+        """Union of the zones."""
+        import shapely
+
+        return shapely.union_all([shapely.Polygon(ring).buffer(0) for ring in self.zones]) if self.zones else shapely.Polygon()
+
+    def _walls_union(self) -> BaseGeometry:
+        import shapely
+
+        lines = [shapely.LineString([a, b]) for a, b in self.all_walls]
+        return shapely.union_all(lines) if lines else shapely.GeometryCollection()
+
+    def _flights_union(self, keep: Iterable[Flight], grow_m: float) -> BaseGeometry | None:
+        import shapely
+
+        polys = [shapely.Polygon(fl.corners).buffer(grow_m) for fl in keep if len(fl.corners) >= 3]
+        return shapely.union_all(polys) if polys else None
+
+    def tactile_floor(self, *, wall_margin_m: float = 0.24, flight_margin_m: float = 0.15) -> BaseGeometry:
+        """The zones away from walls and steep flights: where a tactile strip can run."""
+        floor = self.floor()
+        walls = self._walls_union()
+        if not walls.is_empty:
+            floor = floor.difference(walls.buffer(wall_margin_m))
+        flights = self._flights_union((fl for fl in self.flights if fl.steep), flight_margin_m)
+        return floor if flights is None else floor.difference(flights)
+
+    def walkway(self, *, wall_clearance_m: float = 0.85, flight_clearance_m: float = 0.5) -> BaseGeometry:
+        """The zones clear of walls and of stairs and escalators: where a virtual camera stands."""
+        floor = self.floor()
+        walls = self._walls_union()
+        free = floor.difference(walls.buffer(wall_clearance_m))
+        flights = self._flights_union((fl for fl in self.flights if fl.kind in ("stairs", "escalator")), flight_clearance_m)
+        if flights is not None:
+            free = free.difference(flights)
+        if free.is_empty:
+            free = floor.difference(walls.buffer(0.45))
+        return free
+
+    def long_walls(self, min_span_m: float = 4.5) -> BaseGeometry:
+        """Connected wall chains whose extent reaches ``min_span_m``: the building shell rather than a furniture outline."""
+        import shapely
+
+        walls = self._walls_union()
+        if walls.is_empty:
+            return walls
+        merged = shapely.line_merge(walls)
+        parts = [g for g in getattr(merged, "geoms", [merged]) if not g.is_empty and math.hypot(g.bounds[2] - g.bounds[0], g.bounds[3] - g.bounds[1]) >= min_span_m]
+        return shapely.union_all(parts) if parts else shapely.GeometryCollection()
 
 
-def _span(pts: Sequence[Point2D]) -> float:
-    xs = [p[0] for p in pts]
-    ys = [p[1] for p in pts]
-    return math.hypot(max(xs) - min(xs), max(ys) - min(ys))
-
-
-def _point(raw: object) -> Point2D | None:
-    if isinstance(raw, dict):
+def _xy(raw: object) -> Point2D | None:
+    if isinstance(raw, Mapping):
         return (float(raw.get("x", 0.0)), float(raw.get("y", 0.0)))
     if isinstance(raw, list | tuple) and len(raw) >= 2:
         return (float(raw[0]), float(raw[1]))
     return None
 
 
-def _flight(kind: str, raw: dict[str, object]) -> Flight | None:
-    mouth = _point(raw.get("mouth"))
+def _maps(raw: object) -> list[Mapping[str, Any]]:
+    return [item for item in raw if isinstance(item, Mapping)] if isinstance(raw, list) else []
+
+
+def _flight_box(raw: Mapping[str, Any]) -> tuple[float, float, float, float] | None:
+    """Axis-aligned box of an authored flight from its mouth, length plus landing, and width."""
+    mouth = _xy(raw.get("mouth"))
     size = raw.get("size")
-    axis = _AXIS_OF_MOUTH_SIDE.get(str(raw.get("mouth_side", "")))
-    if mouth is None or axis is None or not isinstance(size, list | tuple) or len(size) < 2:
+    if mouth is None or not isinstance(size, list | tuple) or len(size) < 2:
         return None
-    length, width = float(size[0]), float(size[1])
-    ax, ay = axis
-    nx, ny = -ay, ax
-    half = 0.5 * width
-
-    def local(along: float, across: float) -> Point2D:
-        return (mouth[0] + along * ax + across * nx, mouth[1] + along * ay + across * ny)
-
-    return Flight(
-        name=str(raw.get("name", "")),
-        kind=kind,
-        corners=(local(0.0, -half), local(length, -half), local(length, half), local(0.0, half)),
-        length=length,
-        rise=float(raw.get("rise", 0.0) or 0.0),
-    )
+    length = float(size[0]) + float(raw.get("landing_length") or 0.0)
+    half = 0.5 * float(size[1])
+    mx, my = mouth
+    boxes = {"-y": (mx - half, my, mx + half, my + length), "+y": (mx - half, my - length, mx + half, my), "-x": (mx, my - half, mx + length, my + half), "+x": (mx - length, my - half, mx, my + half)}
+    return boxes.get(str(raw.get("mouth_side") or ""))
 
 
-def read_scan_level(world_doc: dict[str, object], level_index: int = 0) -> ScanLevel:
-    """Parse zones, walls, flights, and objects of ``levels[level_index]`` of a loaded ``world.yaml``."""
+def read_scan_level(world_dir: Path, world_doc: Mapping[str, Any], level_index: int = 0) -> ScanLevel:
+    """Level ``level_index`` of the world at ``world_dir``: its geometry as Arena loads it, its authored walls and objects from ``world_doc``."""
+    try:
+        from arena_simulation_setup.tree.World import WorldView
+    except ImportError as exc:
+        raise ImportError("reading a scan level needs arena_simulation_setup (the Arena workspace)") from exc
+
     levels = world_doc.get("levels")
-    if not isinstance(levels, list) or len(levels) <= level_index or not isinstance(levels[level_index], dict):
+    if not isinstance(levels, list) or len(levels) <= level_index or not isinstance(levels[level_index], Mapping):
         raise ValueError(f"world.yaml has no level {level_index}")
-    level: dict[str, object] = levels[level_index]
+    raw: Mapping[str, Any] = levels[level_index]
+    world = WorldView(world_dir).load()
+    loaded = list(world.levels.values())
+    if len(loaded) != len(levels):
+        raise ValueError(f"world.yaml lists {len(levels)} levels, Arena loads {len(loaded)}")
+    lv = loaded[level_index]
 
-    zones: list[tuple[Point2D, ...]] = []
-    for zone in _items(level.get("zones")):
-        ring = tuple(p for p in (_point(q) for q in _items(zone.get("polygon"))) if p is not None)
-        if len(ring) >= 3:
-            zones.append(ring)
+    zones = tuple(tuple((float(p.x), float(p.y)) for p in z.polygon) for z in lv.zones if len(z.polygon) >= 3)
+    all_walls = tuple(((float(w.start.x), float(w.start.y)), (float(w.end.x), float(w.end.y))) for w in lv.all_walls)
+    flights = tuple(Flight(name=st.name, kind=str(st.kind), corners=tuple((float(c.x), float(c.y)) for c in st.corners()), length=float(st.length), rise=float(st.rise)) for st in lv.stairs)
 
     walls: list[WallChain2D] = []
-    for wall in _items(level.get("walls")):
-        path = tuple(p for p in (_point(q) for q in _items(wall.get("path"))) if p is not None)
+    for wall in _maps(raw.get("walls")):
+        path = tuple(p for p in (_xy(q) for q in wall.get("path") or []) if p is not None)
         if len(path) >= 2:
             walls.append(WallChain2D(path=path, closed=bool(wall.get("closed", False)), kind=str(wall.get("kind", "scan_boundary"))))
 
-    flights: list[Flight] = []
-    for key in _FLIGHT_KEYS:
-        kind = key.removesuffix("s") if key != "stairs" else "stairs"
-        for raw in _items(level.get(key)):
-            kind_here = str(raw.get("kind", kind))
-            fl = _flight(kind_here, raw)
-            if fl is not None:
-                flights.append(fl)
-
-    objects = tuple(o for o in _items(level.get("objects")))
-    return ScanLevel(zones=tuple(zones), walls=tuple(walls), flights=tuple(flights), objects=objects)
-
-
-def _items(raw: object) -> list[dict[str, object]] | list[object]:
-    return list(raw) if isinstance(raw, list) else []
+    boxes = [b for key in _FLIGHT_KEYS for b in (_flight_box(f) for f in _maps(raw.get(key))) if b is not None]
+    pts = [p for ring in zones for p in ring] + [(b[0], b[1]) for b in boxes] + [(b[2], b[3]) for b in boxes]
+    if not pts:
+        pts = [p for seg in all_walls for p in seg]
+    if not pts:
+        raise ValueError("level has neither zones nor walls to bound the scan")
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    objects = tuple(dict(o) for o in _maps(raw.get("objects")))
+    return ScanLevel(zones=zones, walls=tuple(walls), all_walls=all_walls, flights=flights, objects=objects, extent=(min(xs), min(ys), max(xs), max(ys)))
 
 
-def model_name_of(entry: dict[str, object]) -> str:
+def unresolved_wall_kinds(world_dir: Path, level_index: int = 0) -> dict[str, str]:
+    """Wall kinds of the level that Arena cannot resolve for this world (its own ``assets/Common/Wall`` first), with the reason.
+
+    The simulator logs an error per wall segment of such a kind and builds a default wall instead.
+    """
+    from arena_simulation_setup.tree.Wall import WallIdentifier
+    from arena_simulation_setup.tree.World import WorldView
+    from arena_simulation_setup.tree.World.view import world_assets
+
+    view = WorldView(world_dir)
+    world = view.load()
+    lv = list(world.levels.values())[level_index]
+    missing: dict[str, str] = {}
+    with world_assets(view, world):
+        for kind in sorted({w.kind for w in lv.all_walls if w.kind}):
+            try:
+                WallIdentifier(kind).resolve_sync()
+            except Exception as exc:  # noqa: BLE001 - any failure is what the simulator reports per wall
+                missing[kind] = f"{type(exc).__name__}: {exc}"
+    return missing
+
+
+def model_name_of(entry: Mapping[str, Any]) -> str:
     """Bundle directory name of a ``world.yaml`` object's model (``Common/Object/foo`` and ``foo`` both name ``foo``)."""
     return str(entry.get("model", "")).split("/")[-1]
 
 
-def find_scan_object(level: ScanLevel, assets_object_root: Path, name: str | None = None) -> dict[str, object]:
+def find_scan_object(level: ScanLevel, assets_object_root: Path, name: str | None = None) -> dict[str, Any]:
     """The level object holding the scan: named ``name``, else the only one whose bundle has a splat and a collider mesh."""
     if name is not None:
         entry = next((o for o in level.objects if str(o.get("name", "")) == name), None)
@@ -226,65 +280,30 @@ class Raster:
         """``(col, row)`` of the pixel holding world point ``(x, y)``."""
         return int(math.floor((x - self.x0) / self.res)), int(math.floor((self.y_top - y) / self.res))
 
-    def sample(self, mask: np.ndarray, xs: np.ndarray, ys: np.ndarray) -> np.ndarray:
-        """Values of ``mask`` at world points, ``False`` outside the raster."""
-        cols = np.floor((np.asarray(xs) - self.x0) / self.res).astype(np.int64)
-        rows = np.floor((self.y_top - np.asarray(ys)) / self.res).astype(np.int64)
-        inside = (cols >= 0) & (cols < self.width) & (rows >= 0) & (rows < self.height)
-        out = np.zeros(np.shape(xs), dtype=bool)
-        out[inside] = mask[rows[inside], cols[inside]]
-        return out
+    def fill(self, geom: BaseGeometry) -> np.ndarray:
+        """``geom``'s polygons filled into an H x W bool image (vertices rounded to the nearest pixel corner)."""
+        import cv2
+        import shapely
+
+        mask = np.zeros((self.height, self.width), dtype=np.uint8)
+
+        def ring_px(coords: Sequence[tuple[float, ...]]) -> np.ndarray:
+            return np.array([[int(round((c[0] - self.x0) / self.res)), int(round((self.y_top - c[1]) / self.res))] for c in coords], dtype=np.int32)
+
+        for poly in getattr(geom, "geoms", [geom]):
+            if isinstance(poly, shapely.Polygon) and not poly.is_empty:
+                cv2.fillPoly(mask, [ring_px(list(poly.exterior.coords))], (255,))
+                for hole in poly.interiors:
+                    cv2.fillPoly(mask, [ring_px(list(hole.coords))], (0,))
+        return mask > 0
 
 
-def floor_mask(
-    level: ScanLevel,
-    raster: Raster,
-    *,
-    wall_clearance_m: float,
-    flight_clearance_m: float,
-    excluded_flight: Callable[[Flight], bool],
-) -> np.ndarray:
-    """Zones, minus a band of ``wall_clearance_m`` around every wall and ``flight_clearance_m`` around excluded flights, as an H x W bool image."""
-    img = Image.new("L", (raster.width, raster.height), 0)
-    draw = ImageDraw.Draw(img)
-    for ring in level.zones:
-        draw.polygon(raster.to_px(ring), fill=255)
-    for fl in level.flights:
-        if excluded_flight(fl):
-            draw.polygon(raster.to_px(fl.corners), fill=0)
-            _stroke_ring(draw, raster, fl.corners, flight_clearance_m, fill=0)
-    for a, b in level.wall_segments():
-        _stroke(draw, raster, (a, b), wall_clearance_m, fill=0)
-    return np.asarray(img, dtype=np.uint8) > 127
+def tactile_search_mask(level: ScanLevel, raster: Raster, alpha: np.ndarray, *, wall_margin_m: float = 0.24, flight_margin_m: float = 0.15, edge_px: int = 25) -> np.ndarray:
+    """Where to search tactile strips: ``level.tactile_floor`` on solid scan, the alpha edge eroded by an ``edge_px`` disc so ragged scan fringes never read as ribs."""
+    import cv2
 
-
-def zones_mask(level: ScanLevel, raster: Raster, grow_m: float = 0.0) -> np.ndarray:
-    """The zones grown by ``grow_m``, as an H x W bool image."""
-    img = Image.new("L", (raster.width, raster.height), 0)
-    draw = ImageDraw.Draw(img)
-    for ring in level.zones:
-        draw.polygon(raster.to_px(ring), fill=255)
-        if grow_m > 0.0:
-            _stroke_ring(draw, raster, ring, grow_m, fill=255)
-    return np.asarray(img, dtype=np.uint8) > 127
-
-
-def _stroke(draw: ImageDraw.ImageDraw, raster: Raster, seg: Sequence[Point2D], radius_m: float, *, fill: int) -> None:
-    """Paint a segment buffered by ``radius_m`` with round caps."""
-    r_px = radius_m / raster.res
-    pts = raster.to_px(seg)
-    if r_px > 0.5:
-        draw.line(pts, fill=fill, width=max(1, int(round(2.0 * r_px))))
-        for px, py in pts:
-            draw.ellipse((px - r_px, py - r_px, px + r_px, py + r_px), fill=fill)
-    else:
-        draw.line(pts, fill=fill, width=1)
-
-
-def _stroke_ring(draw: ImageDraw.ImageDraw, raster: Raster, ring: Sequence[Point2D], radius_m: float, *, fill: int) -> None:
-    closed = [*ring, ring[0]]
-    for i in range(len(ring)):
-        _stroke(draw, raster, (closed[i], closed[i + 1]), radius_m, fill=fill)
+    solid = cv2.erode((np.asarray(alpha) > 140).astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (edge_px, edge_px))) > 0
+    return raster.fill(level.tactile_floor(wall_margin_m=wall_margin_m, flight_margin_m=flight_margin_m)) & solid
 
 
 def erode_square(mask: np.ndarray, radius: int) -> np.ndarray:
@@ -311,18 +330,3 @@ def _window_sum(arr: np.ndarray, radius: int, axis: int) -> np.ndarray:
     hi = np.take(csum, np.arange(k, k + n), axis=axis)
     lo = np.take(csum, np.arange(0, n), axis=axis)
     return (hi - lo).astype(np.int32)
-
-
-def segment_distances(points_xy: np.ndarray, segments: Sequence[tuple[Point2D, Point2D]]) -> np.ndarray:
-    """Distance of each point to the nearest segment (``inf`` without segments)."""
-    pts = np.asarray(points_xy, dtype=np.float64).reshape(-1, 2)
-    if not segments:
-        return np.full(len(pts), np.inf)
-    seg = np.asarray(segments, dtype=np.float64)
-    a = seg[:, 0][None, :, :]
-    d = (seg[:, 1] - seg[:, 0])[None, :, :]
-    p = pts[:, None, :]
-    l2 = np.maximum((d**2).sum(-1), 1e-12)
-    t = np.clip(((p - a) * d).sum(-1) / l2, 0.0, 1.0)
-    closest = a + t[..., None] * d
-    return np.sqrt(((p - closest) ** 2).sum(-1)).min(axis=1)

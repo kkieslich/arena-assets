@@ -40,10 +40,12 @@ collider = [
     "scipy>=1.15",
     "torch>=2.4",
 ]
-# splat-segment --detect
+# splat-segment --detect (also needs arena_simulation_setup from the Arena workspace)
 detect = [
+    "opencv-python>=4.10",
     "scikit-image>=0.26",
     "scipy>=1.15",
+    "shapely>=2.0",
     "torch>=2.4",
     "torchvision>=0.19",
     "transformers>=4.56",

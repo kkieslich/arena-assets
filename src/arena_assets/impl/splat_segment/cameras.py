@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib.util
 import math
 from collections.abc import Sequence
 
@@ -92,103 +91,32 @@ def estimate_floor_elevation_grid(
         if wmask.shape != (ny, nx):
             raise ValueError(f"walk_mask shape {wmask.shape} does not match grid {(ny, nx)}")
 
-    # Fill missing cells from nearest valid floor cells and apply light 3x3 min + box smoothing
+    # Nearest-cell fill, a 3 x 3 minimum against pillar and wall cells, then a 0.6 m (1.2 cell) Gaussian
+    from scipy import ndimage
+
     z_filled = _fill_nan_nearest(z_grid)
-    z_min3 = _min_filter_3x3(z_filled)
-    z_smooth = _box_blur_3x3(z_min3).astype(np.float32)
+    z_smooth = np.asarray(ndimage.gaussian_filter(ndimage.minimum_filter(z_filled, size=3), sigma=1.2), dtype=np.float32)
     return FloorElevationGrid(z_grid=z_smooth, walk_mask=wmask, x0=x0, y0=y0, cell_m=cell_m)
 
 
 def _fill_nan_nearest(grid: np.ndarray) -> np.ndarray:
+    from scipy import ndimage
+
     missing = np.isnan(grid)
     if not np.any(missing):
         return grid.copy()
     if np.all(missing):
         return np.zeros_like(grid, dtype=np.float32)
-    if importlib.util.find_spec("scipy") is not None:
-        from scipy import ndimage
-
-        inds = ndimage.distance_transform_edt(missing, return_distances=False, return_indices=True)
-        assert isinstance(inds, np.ndarray)
-        return grid[tuple(inds)].astype(np.float32)
-
-    vy, vx = np.nonzero(~missing)
-    vals = grid[vy, vx]
-    my, mx = np.nonzero(missing)
-    out = grid.copy()
-    for y_i, x_i in zip(my.tolist(), mx.tolist(), strict=True):
-        d2 = (vy - y_i) ** 2 + (vx - x_i) ** 2
-        out[y_i, x_i] = vals[int(np.argmin(d2))]
-    return out.astype(np.float32)
-
-
-def _min_filter_3x3(grid: np.ndarray) -> np.ndarray:
-    padded = np.pad(grid, 1, mode="edge")
-    h, w = grid.shape
-    acc = grid.copy()
-    for dy in range(3):
-        for dx in range(3):
-            acc = np.minimum(acc, padded[dy : dy + h, dx : dx + w])
-    return acc
-
-
-def _box_blur_3x3(grid: np.ndarray) -> np.ndarray:
-    padded = np.pad(grid, 1, mode="edge")
-    h, w = grid.shape
-    acc = np.zeros_like(grid, dtype=np.float64)
-    for dy in range(3):
-        for dx in range(3):
-            acc += padded[dy : dy + h, dx : dx + w]
-    return (acc / 9.0).astype(np.float32)
+    inds = ndimage.distance_transform_edt(missing, return_distances=False, return_indices=True)
+    assert isinstance(inds, np.ndarray)
+    return grid[tuple(inds)].astype(np.float32)
 
 
 def _medial_skeleton(mask: np.ndarray) -> np.ndarray:
-    """Compute binary medial skeleton of walkable mask (uses `skimage` when installed, else Chamfer distance ridge)."""
-    if importlib.util.find_spec("skimage") is not None:
-        sk_morph = importlib.import_module("skimage.morphology")
-        return np.asarray(sk_morph.medial_axis(mask), dtype=bool)
+    """Medial axis of ``mask``; a fixed seed for skimage's random tie-breaking keeps the cameras the same from run to run."""
+    from skimage.morphology import medial_axis
 
-    # Pure-NumPy Chamfer 3-4 distance transform + local ridge maxima
-    h, w = mask.shape
-    inf = h + w + 10
-    dist = np.where(mask, inf, 0).astype(np.int32)
-    for r in range(h):
-        for c in range(w):
-            if dist[r, c] == 0:
-                continue
-            best = dist[r, c]
-            if r > 0:
-                best = min(best, dist[r - 1, c] + 3)
-                if c > 0:
-                    best = min(best, dist[r - 1, c - 1] + 4)
-                if c + 1 < w:
-                    best = min(best, dist[r - 1, c + 1] + 4)
-            if c > 0:
-                best = min(best, dist[r, c - 1] + 3)
-            dist[r, c] = best
-    for r in range(h - 1, -1, -1):
-        for c in range(w - 1, -1, -1):
-            if dist[r, c] == 0:
-                continue
-            best = dist[r, c]
-            if r + 1 < h:
-                best = min(best, dist[r + 1, c] + 3)
-                if c + 1 < w:
-                    best = min(best, dist[r + 1, c + 1] + 4)
-                if c > 0:
-                    best = min(best, dist[r + 1, c - 1] + 4)
-            if c + 1 < w:
-                best = min(best, dist[r, c + 1] + 3)
-            dist[r, c] = best
-
-    padded = np.pad(dist, 1, mode="constant", constant_values=0)
-    max_nb = np.zeros_like(dist)
-    for dy in range(3):
-        for dx in range(3):
-            if dy == 1 and dx == 1:
-                continue
-            max_nb = np.maximum(max_nb, padded[dy : dy + h, dx : dx + w])
-    return (dist > 0) & (dist >= max_nb)
+    return np.asarray(medial_axis(mask, rng=0), dtype=bool)
 
 
 def plan_medial_cameras(

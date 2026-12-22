@@ -7,6 +7,7 @@ import http.server
 import json
 import math
 import re
+import shutil
 import threading
 from collections.abc import Iterator, Sequence
 from pathlib import Path
@@ -22,7 +23,7 @@ from arena_assets.impl.splat_segment import SegmentedObject3D, parse_vlm_groundi
 from arena_assets.impl.splat_segment.detect import DetectConfig, ScanDetector, nms_xyxy
 from arena_assets.impl.splat_segment.lifting import ClusterConfig
 from arena_assets.impl.splat_segment.models import DetectionModels, Detections
-from arena_assets.impl.splat_segment.scan import Raster, erode_square, find_scan_object, floor_mask, read_scan_level, zones_mask
+from arena_assets.impl.splat_segment.scan import Raster, erode_square, find_scan_object, read_scan_level, tactile_search_mask
 from arena_assets.impl.splat_segment.vlm import PRIOR_PROMPTS, EndpointError, OpenAiChatVlm, is_local_host, parse_reply, reconcile, reject_reason, resolve_endpoint
 from arena_assets.semantic.lint import lint_file
 from arena_assets.semantic.taxonomy import load_spec
@@ -103,12 +104,15 @@ def _write_scan_bundle(root: Path, model: str = "hall_scan") -> Path:
                 "id": "0",
                 "zones": [{"name": "hall", "polygon": [[0, 0], [14, 0], [14, 5], [0, 5]]}],
                 "walls": [{"path": [[0, 0], [14, 0], [14, 5], [0, 5]], "closed": True, "kind": "scan_boundary"}],
-                "stairs": [{"name": "stair_up", "mouth": [13.0, 1.0], "mouth_side": "-y", "size": [2.0, 1.2], "rise": 1.5}],
+                "stairs": [{"name": "stair_up", "mouth": [13.0, 1.0], "mouth_side": "-y", "size": [2.0, 1.2], "rise": 1.5, "to": "0"}],
                 "objects": [{"name": "hall_scan", "model": model, "pose": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]}],
             }
         ],
     }
     (root / "world.yaml").write_text(yaml.safe_dump(world, sort_keys=False), encoding="utf-8")
+    kind_dir = root / "assets" / "Common" / "Wall" / "scan_boundary"
+    kind_dir.mkdir(parents=True)
+    (kind_dir / "scan_boundary.yaml").write_text("main:\n- {material: Plaster_Wall, height: 2.5, visible: false, shadows: false, solid: false}\n", encoding="utf-8")
     (root / "kg.yaml").write_text("format: arena-kg/1\nuses: [core@2]\nentities:\n- id: room:hall\n  props: {type: Hall}\n", encoding="utf-8")
     return root
 
@@ -123,26 +127,39 @@ def _tree_digest(root: Path) -> str:
 
 
 def test_scan_level_rasters_and_scan_object(tmp_path: Path) -> None:
+    pytest.importorskip("arena_simulation_setup")
+    shapely = pytest.importorskip("shapely")
+    pytest.importorskip("cv2")
     scan = _write_scan_bundle(tmp_path / "scan")
     doc = yaml.safe_load((scan / "world.yaml").read_text(encoding="utf-8"))
-    level = read_scan_level(doc)
+    level = read_scan_level(scan, doc)
     assert level.bounds() == (0.0, 0.0, 14.0, 5.0)
-    assert len(level.wall_segments()) == 4
-    (stair,) = level.flights
-    assert stair.kind == "stairs" and stair.steep
-    assert sorted(stair.corners) == sorted(((12.4, 1.0), (12.4, 3.0), (13.6, 3.0), (13.6, 1.0)))
+    assert len(level.wall_segments()) > 4  # the hall outline plus the stair sides Arena builds
+    assert {fl.kind for fl in level.flights} == {"stairs"} and all(fl.steep for fl in level.flights)
+    assert shapely.union_all([shapely.Polygon(fl.corners) for fl in level.flights]).equals(shapely.box(12.4, 1.0, 13.6, 3.0))
 
-    raster = Raster.covering(level.bounds(), 0.1)
-    walk = floor_mask(level, raster, wall_clearance_m=0.85, flight_clearance_m=0.5, excluded_flight=lambda fl: fl.kind != "ramp")
-    hit = lambda x, y: bool(raster.sample(walk, np.array([x]), np.array([y]))[0])  # noqa: E731
+    walk = level.walkway(wall_clearance_m=0.85, flight_clearance_m=0.5)
+    hit = lambda x, y: bool(shapely.contains_xy(walk, x, y))  # noqa: E731
     assert hit(5.0, 2.5)
     assert not hit(0.5, 2.5)  # inside the wall band
     assert not hit(13.0, 2.0)  # on the stair
     assert not hit(12.0, 2.0)  # in the stair's clearance band
     assert not hit(-0.5, 2.5)  # outside the zones
-    grown = zones_mask(level, raster, 0.35)
-    assert bool(raster.sample(grown, np.array([-0.2]), np.array([2.5]))[0])
-    assert not bool(raster.sample(grown, np.array([-0.6]), np.array([2.5]))[0])
+    grown = level.floor().buffer(0.35)
+    assert bool(shapely.contains_xy(grown, -0.2, 2.5))
+    assert not bool(shapely.contains_xy(grown, -0.6, 2.5))
+    assert level.long_walls().distance(shapely.Point(7.0, 2.5)) == pytest.approx(2.5)
+
+    raster = Raster.covering(level.bounds(), 0.02)
+    alpha = np.full((raster.height, raster.width), 255, dtype=np.uint8)
+    search = tactile_search_mask(level, raster, alpha)
+    at = lambda x, y: bool(search[raster.pixel(x, y)[1], raster.pixel(x, y)[0]])  # noqa: E731
+    assert at(5.0, 2.5)
+    assert not at(0.1, 2.5)  # within 0.24 m of the wall
+    assert not at(13.0, 2.0)  # on the stair
+    assert not at(-0.5, 2.5)  # outside the zones
+    alpha[:, : raster.width // 2] = 0
+    assert not tactile_search_mask(level, raster, alpha)[raster.pixel(5.0, 2.5)[1], raster.pixel(5.0, 2.5)[0]]
 
     entry = find_scan_object(level, scan / "assets" / "Common" / "Object")
     assert entry["name"] == "hall_scan"
@@ -358,7 +375,13 @@ def _no_models(cfg: DetectConfig, device: str) -> DetectionModels:
     raise AssertionError("cached stages must not load the models")
 
 
+def _need_detect_deps() -> None:
+    for module in ("arena_simulation_setup", "torch", "cv2", "shapely", "skimage", "scipy"):
+        pytest.importorskip(module)
+
+
 def test_detect_synthetic_scan_to_world_and_resume(tmp_path: Path) -> None:
+    _need_detect_deps()
     scan = _write_scan_bundle(tmp_path / "scan")
     before = _tree_digest(scan)
     out, work = tmp_path / "worlds" / "hall", tmp_path / "worlds" / "hall.detect"
@@ -400,6 +423,9 @@ def test_detect_synthetic_scan_to_world_and_resume(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="another scan or detection config"):
         ScanDetector(scan, out, work, DetectConfig(device="cpu", image_size=96), vlm=_NoVlm(), models_factory=_no_models, resume=True, log=lambda _m: None).run()  # type: ignore[arg-type]
+    shutil.rmtree(scan / "assets" / "Common" / "Wall")
+    with pytest.raises(ValueError, match="kinds Arena cannot resolve.*scan_boundary"):
+        ScanDetector(scan, tmp_path / "worlds" / "other", tmp_path / "worlds" / "other.detect", cfg, vlm=_NoVlm(), log=lambda _m: None)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="must lie outside"):
         ScanDetector(scan, scan / "world_out", work, cfg, vlm=_NoVlm(), log=lambda _m: None)  # type: ignore[arg-type]
 

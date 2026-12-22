@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import collections
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING
 
 import attrs
 import numpy as np
@@ -12,6 +13,9 @@ import numpy as np
 from arena_assets.impl.collider_gen.cameras import Camera
 from arena_assets.impl.collider_gen.gaussians import GaussianSet
 from arena_assets.impl.collider_gen.render import GpuGaussianScene
+
+if TYPE_CHECKING:
+    import shapely
 
 
 @attrs.frozen
@@ -46,6 +50,10 @@ class ClusterConfig:
     min_vis_ratio: float = 0.18
     min_accum_weight: float = 0.15
     max_object_span_m: float = 5.2
+    wall_slice_m: tuple[float, float, float] = (3.2, 0.14, 2.15)
+    """A candidate longer than the first, thinner than the second, and taller than the third is a slice of wall paint."""
+    min_box_m: float = 0.12
+    min_height_m: float = 0.15
     ceiling_band_m: tuple[float, float] = (2.25, 2.95)
     min_ceiling_column_gaussians: int = 100
     min_ceiling_mid_gaussians: int | None = None
@@ -77,38 +85,37 @@ class SegmentedObject3D:
     """Indices of the fused ``MaskObservation2D`` observations, for fetching the views that saw the object."""
 
 
-def oriented_bbox_2d(pts_xy: np.ndarray) -> tuple[float, float, float, float, float]:
-    """Fit minimum-area 2D oriented bounding box `(cx, cy, width, depth, yaw_rad)` in pure NumPy."""
-    pts = np.asarray(pts_xy, dtype=np.float64).reshape(-1, 2)
-    if len(pts) == 0:
-        return 0.0, 0.0, 0.1, 0.1, 0.0
-    mean_xy = pts.mean(axis=0)
-    centered = pts - mean_xy
-    # Search candidate angles from PCA principal axis + fine 2-degree sweep over [0, pi/2)
-    cov = (centered.T @ centered) / max(1, len(pts))
-    eigvals, eigvecs = np.linalg.eigh(cov)
-    pca_yaw = math.atan2(float(eigvecs[1, 1]), float(eigvecs[0, 1]))
-    angles = [pca_yaw + math.radians(d) for d in range(-45, 46, 3)] + [math.radians(d) for d in range(0, 90, 5)]
+def min_area_rect(pts_xy: np.ndarray) -> tuple[float, float, float, float, float]:
+    """Minimum-area rectangle around all points ``(cx, cy, width, depth, yaw_rad)``, sides at least 0.08 m."""
+    import cv2
 
-    best_area = math.inf
-    best_params = (float(mean_xy[0]), float(mean_xy[1]), 0.12, 0.12, 0.0)
-    for ang in angles:
-        ca, sa = math.cos(ang), math.sin(ang)
-        lx = centered[:, 0] * ca + centered[:, 1] * sa
-        ly = -centered[:, 0] * sa + centered[:, 1] * ca
-        x_lo, x_hi = float(np.percentile(lx, 2)), float(np.percentile(lx, 98))
-        y_lo, y_hi = float(np.percentile(ly, 2)), float(np.percentile(ly, 98))
-        w = max(0.10, x_hi - x_lo)
-        d = max(0.10, y_hi - y_lo)
-        area = w * d
-        if area < best_area:
-            best_area = area
-            mid_x, mid_y = 0.5 * (x_lo + x_hi), 0.5 * (y_lo + y_hi)
-            cx = float(mean_xy[0]) + mid_x * ca - mid_y * sa
-            cy = float(mean_xy[1]) + mid_x * sa + mid_y * ca
-            yaw_norm = math.atan2(math.sin(ang), math.cos(ang))
-            best_params = (cx, cy, w, d, yaw_norm)
-    return best_params
+    (cx, cy), (rw, rh), angle_deg = cv2.minAreaRect(np.ascontiguousarray(np.asarray(pts_xy).reshape(-1, 2), dtype=np.float32))
+    yaw = math.radians(float(angle_deg))
+    return float(cx), float(cy), max(0.08, float(rw)), max(0.08, float(rh)), math.atan2(math.sin(yaw), math.cos(yaw))
+
+
+def percentile_box(pts_xy: np.ndarray, cx: float, cy: float, yaw: float, min_side_m: float = 0.12) -> tuple[float, float, float, float]:
+    """The 2nd-98th percentile extents of the points along ``yaw`` around ``(cx, cy)``: ``(cx, cy, width, depth)`` of the recentred box."""
+    pts = np.asarray(pts_xy, dtype=np.float64).reshape(-1, 2)
+    ca, sa = math.cos(yaw), math.sin(yaw)
+    lx = (pts[:, 0] - cx) * ca + (pts[:, 1] - cy) * sa
+    ly = -(pts[:, 0] - cx) * sa + (pts[:, 1] - cy) * ca
+    x_lo, x_hi = float(np.percentile(lx, 2)), float(np.percentile(lx, 98))
+    y_lo, y_hi = float(np.percentile(ly, 2)), float(np.percentile(ly, 98))
+    mid_lx, mid_ly = 0.5 * (x_lo + x_hi), 0.5 * (y_lo + y_hi)
+    return cx + mid_lx * ca - mid_ly * sa, cy + mid_lx * sa + mid_ly * ca, max(min_side_m, x_hi - x_lo), max(min_side_m, y_hi - y_lo)
+
+
+def oriented_bbox_2d(pts_xy: np.ndarray, min_side_m: float = 0.12) -> tuple[float, float, float, float, float]:
+    """Oriented 2D box ``(cx, cy, width, depth, yaw_rad)``: the minimum-area rectangle's direction, the points' 2nd-98th percentile extents."""
+    cx, cy, _, _, yaw = min_area_rect(pts_xy)
+    bx, by, w, d = percentile_box(pts_xy, cx, cy, yaw, min_side_m)
+    return bx, by, w, d, yaw
+
+
+def _voxel_hash(means: np.ndarray, voxel_m: float) -> np.ndarray:
+    v = np.floor(np.asarray(means) / voxel_m).astype(np.int64)
+    return (v[:, 0] * 73856093) ^ (v[:, 1] * 19349663) ^ (v[:, 2] * 83492791)
 
 
 def lift_view_masks(
@@ -130,12 +137,15 @@ def lift_view_masks(
     min_gaussians: int = 8,
     core_radius_m: float = 2.2,
     min_core_gaussians: int = 6,
+    voxel_m: float = 0.08,
+    min_voxels: int = 4,
 ) -> tuple[list[MaskObservation2D], np.ndarray]:
     """Lift M 2D masks from `camera` onto 3D Gaussians via exact transmittance weights.
 
     A Gaussian joins a mask when the mask holds at least ``min_weight`` of its transmittance weight in this view and at
     least ``min_visibility_share`` of all its weight in this view; a mask keeps the Gaussians within ``core_radius_m`` of
-    their median, and is dropped below ``min_gaussians`` hits or ``min_core_gaussians`` kept.
+    their median, and is dropped below ``min_gaussians`` hits, ``min_core_gaussians`` kept, or ``min_voxels`` distinct
+    ``voxel_m`` voxels.
     """
     m_arr = np.asarray(masks_2d, dtype=np.float32)
     if m_arr.ndim == 2:
@@ -161,6 +171,8 @@ def lift_view_masks(
         med = np.median(pts, axis=0)
         core = np.linalg.norm(pts - med[None, :], axis=1) <= core_radius_m
         if int(core.sum()) < min_core_gaussians:
+            continue
+        if len(np.unique(_voxel_hash(pts[core], voxel_m))) < min_voxels:
             continue
         emb = emb_arr[mi]
         emb_norm = float(np.linalg.norm(emb))
@@ -235,23 +247,12 @@ def _prune_3d_floaters(pts: np.ndarray, g_arr: np.ndarray, voxel_m: float) -> tu
     return pts[keep], g_arr[keep]
 
 
-def _aabb_overlap_ratio(a: SegmentedObject3D, b: SegmentedObject3D) -> float:
-    """Fast 2D oriented footprint overlap check via dense sample grid inside smaller box."""
-    if abs(a.z_floor - b.z_floor) > 1.0:
-        return 0.0
-    if math.hypot(a.cx - b.cx, a.cy - b.cy) > 0.6 * (max(a.width, a.depth) + max(b.width, b.depth)):
-        return 0.0
-    small, big = (a, b) if (a.width * a.depth) <= (b.width * b.depth) else (b, a)
-    grid_t = np.linspace(-0.45, 0.45, 7)
-    gx, gy = np.meshgrid(grid_t * small.width, grid_t * small.depth)
-    cs, ss = math.cos(small.yaw), math.sin(small.yaw)
-    wx = small.cx + gx.ravel() * cs - gy.ravel() * ss
-    wy = small.cy + gx.ravel() * ss + gy.ravel() * cs
-    cb, sb = math.cos(big.yaw), math.sin(big.yaw)
-    lx = (wx - big.cx) * cb + (wy - big.cy) * sb
-    ly = -(wx - big.cx) * sb + (wy - big.cy) * cb
-    inside = (np.abs(lx) <= big.width * 0.5) & (np.abs(ly) <= big.depth * 0.5)
-    return float(inside.mean())
+def _footprint(c: SegmentedObject3D) -> shapely.Polygon:
+    import shapely
+
+    ca, sa = math.cos(c.yaw), math.sin(c.yaw)
+    hw, hd = c.width * 0.5, c.depth * 0.5
+    return shapely.Polygon([(c.cx + lx * ca - ly * sa, c.cy + lx * sa + ly * ca) for lx, ly in ((-hw, -hd), (hw, -hd), (hw, hd), (-hw, hd))])
 
 
 def fuse_multiview_clusters(
@@ -261,8 +262,16 @@ def fuse_multiview_clusters(
     *,
     floor_z_per_gaussian: np.ndarray | None = None,
     config: ClusterConfig | None = None,
+    floor_z_at: Callable[[float, float], float] | None = None,
+    on_floor: Callable[[float, float], bool] | None = None,
 ) -> list[SegmentedObject3D]:
-    """Fuse multi-view lifted 2D observations into discrete 3D Gaussian object candidates."""
+    """Fuse multi-view lifted 2D observations into discrete 3D Gaussian object candidates.
+
+    A candidate needs ``min_views`` views, its minimum-area rectangle centred ``on_floor`` (when given), a span within
+    ``max_object_span_m``, and not the shape of a wall slice; of overlapping candidates (footprints sharing more than 52 %
+    of the smaller one, floors within 1 m) the one with most views and Gaussians stays. Heights are measured from
+    ``floor_z_at`` the box centre, else from the median floor under the candidate's Gaussians.
+    """
     cfg = config or ClusterConfig()
     m_tot = len(observations)
     if m_tot == 0:
@@ -272,10 +281,7 @@ def fuse_multiview_clusters(
     f_z = np.asarray(floor_z_per_gaussian, dtype=np.float32) if floor_z_per_gaussian is not None else np.zeros(len(gaussians), dtype=np.float32)
     rel_z_all = gaussians.means[:, 2] - f_z
 
-    vx = np.floor(gaussians.means[:, 0] / cfg.voxel_size_m).astype(np.int64)
-    vy = np.floor(gaussians.means[:, 1] / cfg.voxel_size_m).astype(np.int64)
-    vz = np.floor(gaussians.means[:, 2] / cfg.voxel_size_m).astype(np.int64)
-    vox_hash = (vx * 73856093) ^ (vy * 19349663) ^ (vz * 83492791)
+    vox_hash = _voxel_hash(gaussians.means, cfg.voxel_size_m)
 
     vox_sets = [set(np.unique(vox_hash[o.gaussian_ids]).tolist()) for o in observations]
     centroids = np.array([gaussians.means[o.gaussian_ids].mean(axis=0) for o in observations], dtype=np.float32)
@@ -327,15 +333,19 @@ def fuse_multiview_clusters(
         if len(g_arr) < (cfg.min_gaussians if cfg.min_core_gaussians is None else cfg.min_core_gaussians):
             continue
 
-        cx, cy, w, d, yaw = oriented_bbox_2d(pts[:, :2])
-        if max(w, d) > cfg.max_object_span_m:
+        cx, cy, _, _, yaw = min_area_rect(pts[:, :2])
+        if on_floor is not None and not on_floor(cx, cy):
             continue
+        cx, cy, w, d = percentile_box(pts[:, :2], cx, cy, yaw, cfg.min_box_m)
 
-        fz_center = float(np.median(f_z[g_arr]))
+        fz_center = float(floor_z_at(cx, cy)) if floor_z_at is not None else float(np.median(f_z[g_arr]))
         rel_h = pts[:, 2] - fz_center
         z_min_rel = float(np.percentile(rel_h, 3))
         z_max_rel = float(np.percentile(rel_h, 98))
-        height_m = max(0.12, z_max_rel - max(0.0, z_min_rel))
+        height_m = max(cfg.min_height_m, z_max_rel - max(0.0, z_min_rel))
+        slice_span, slice_thick, slice_h = cfg.wall_slice_m
+        if max(w, d) > cfg.max_object_span_m or (max(w, d) > slice_span and min(w, d) < slice_thick and height_m > slice_h):
+            continue
 
         ca, sa = math.cos(yaw), math.sin(yaw)
         in_xy = (np.abs((gaussians.means[:, 0] - cx) * ca + (gaussians.means[:, 1] - cy) * sa) <= w * 0.45) & (np.abs(-(gaussians.means[:, 0] - cx) * sa + (gaussians.means[:, 1] - cy) * ca) <= d * 0.45) & (gaussians.opacities >= 0.15)
@@ -378,8 +388,11 @@ def fuse_multiview_clusters(
 
     raw_candidates.sort(key=lambda c: (c.num_views, len(c.gaussian_ids)), reverse=True)
     deduped: list[SegmentedObject3D] = []
+    kept_polys: list[shapely.Polygon] = []
     for cand in raw_candidates:
-        if any(_aabb_overlap_ratio(cand, prev) > 0.52 for prev in deduped):
+        poly = _footprint(cand)
+        if any(abs(cand.z_floor - prev.z_floor) <= 1.0 and poly.intersection(pp).area > 0.52 * min(poly.area, pp.area) for prev, pp in zip(deduped, kept_polys, strict=True)):
             continue
         deduped.append(cand)
+        kept_polys.append(poly)
     return deduped

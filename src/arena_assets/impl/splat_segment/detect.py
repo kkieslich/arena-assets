@@ -50,13 +50,12 @@ from arena_assets.impl.splat_segment.scan import (
     collider_points_world,
     erode_square,
     find_scan_object,
-    floor_mask,
     load_scan_gaussians,
     model_name_of,
     pose_matrix,
     read_scan_level,
-    segment_distances,
-    zones_mask,
+    tactile_search_mask,
+    unresolved_wall_kinds,
 )
 from arena_assets.impl.splat_segment.tactile import TactileConfig, extract_tactile_polylines
 from arena_assets.impl.splat_segment.vlm import (
@@ -121,7 +120,7 @@ class DetectConfig:
     floor_slab_m: tuple[float, float] = (-0.10, 0.22)
     tactile_wall_clearance_m: float = 0.24
     tactile_flight_clearance_m: float = 0.15
-    tactile_edge_erode_m: float = 0.24
+    tactile_edge_disc_px: int = 25
     camera_spacing_m: float = 4.2
     camera_wall_clearance_m: float = 0.85
     camera_flight_clearance_m: float = 0.5
@@ -327,8 +326,12 @@ class ScanDetector:
         _check_dirs(self.scan_dir, self.out_world, self.work_dir)
 
         self.world_doc: dict[str, Any] = yaml.safe_load((self.scan_dir / "world.yaml").read_text(encoding="utf-8"))
-        self.level: ScanLevel = read_scan_level(self.world_doc, config.level_index)
+        self.level: ScanLevel = read_scan_level(self.scan_dir, self.world_doc, config.level_index)
+        self._long_walls: Any = None
         self.assets_root = self.scan_dir / "assets" / "Common" / "Object"
+        missing = unresolved_wall_kinds(self.scan_dir, config.level_index)
+        if missing:
+            raise ValueError(f"the scan's walls use kinds Arena cannot resolve, give each an assets/Common/Wall/<kind>/<kind>.yaml in the bundle: {missing}")
         self.scan_entry = find_scan_object(self.level, self.assets_root, config.scan_object)
         self.scan_model = model_name_of(self.scan_entry)
         self.scan_bundle = self.assets_root / self.scan_model
@@ -462,17 +465,13 @@ class ScanDetector:
                 st.cached = True
                 paths = json.loads(path.read_text(encoding="utf-8"))["tactile_paths"]
             else:
-                valid = floor_mask(self.level, raster, wall_clearance_m=self.cfg.tactile_wall_clearance_m, flight_clearance_m=self.cfg.tactile_flight_clearance_m, excluded_flight=lambda fl: fl.steep)
-                valid &= erode_square(alpha > 140, int(round(self.cfg.tactile_edge_erode_m / raster.res)))
+                valid = tactile_search_mask(self.level, raster, alpha, wall_margin_m=self.cfg.tactile_wall_clearance_m, flight_margin_m=self.cfg.tactile_flight_clearance_m, edge_px=self.cfg.tactile_edge_disc_px)
                 self.log(f"  walkable floor {valid.sum() * raster.res**2:.0f} m^2")
                 embedder = self._models_loaded().embedder
                 prompts = (*_TACTILE_POS, *_TACTILE_NEG)
 
-                def scorer(rgb: np.ndarray, pts: Sequence[tuple[float, float]]) -> float:
-                    crops = _strip_crops(rgb, pts, raster)
-                    if not crops:
-                        return 0.5
-                    probs = embedder.text_probs(crops, prompts)
+                def scorer(crops: Sequence[np.ndarray]) -> float:
+                    probs = embedder.text_probs(list(crops), prompts)
                     return float(probs[:, : len(_TACTILE_POS)].sum(axis=1).mean())
 
                 lines = extract_tactile_polylines(
@@ -484,6 +483,7 @@ class ScanDetector:
                     wall_segments=self.level.wall_segments(),
                     semantic_scorer=scorer,
                     device=self.device,
+                    log=self.log,
                 )
                 paths = [{"name": pl.name, "path": [list(p) for p in pl.path], "width": pl.width, "length_m": pl.length_m, "mean_rib_score": pl.mean_rib_score, "semantic_prob": pl.semantic_prob} for pl in lines]
                 path.write_text(json.dumps({"tactile_paths": paths}, indent=1), encoding="utf-8")
@@ -500,9 +500,22 @@ class ScanDetector:
                 return self._load_candidates()
             cams = self._cameras(grid)
             observations, crops, total_vis = self._detect_views(gaussians, floor_z, cams)
-            cands = fuse_multiview_clusters(gaussians, total_vis, observations, floor_z_per_gaussian=floor_z, config=self.cfg.cluster)
+            import shapely
+
+            floor_check = self.level.floor().buffer(self.cfg.floor_containment_m) if self.level.zones else None
+            if floor_check is not None:
+                shapely.prepare(floor_check)
+            cands = fuse_multiview_clusters(
+                gaussians,
+                total_vis,
+                observations,
+                floor_z_per_gaussian=floor_z,
+                config=self.cfg.cluster,
+                floor_z_at=lambda x, y: float(grid.lookup(np.array([[x, y]]))[0]),
+                on_floor=None if floor_check is None else (lambda x, y: bool(shapely.contains_xy(floor_check, x, y))),
+            )
+            self.summary.candidates = len(cands)
             self.log(f"  {len(cands)} fused 3D candidates")
-            cands = self._filter_candidates(cands)
             cands.sort(key=lambda c: (c.cy, c.cx))
             picked = {c.cand_id: self._pick_crops(c, observations, crops, ortho, raster) for c in cands}
             embedder = self._models_loaded().embedder
@@ -519,19 +532,13 @@ class ScanDetector:
     # -- candidates helpers -----------------------------------------------------------------------------------------
 
     def _cameras(self, grid: FloorElevationGrid) -> list[Any]:
-        fine = Raster.covering(self.level.bounds(), 0.1)
+        import shapely
 
-        def walk(clearance: float) -> np.ndarray:
-            mask = floor_mask(self.level, fine, wall_clearance_m=clearance, flight_clearance_m=self.cfg.camera_flight_clearance_m, excluded_flight=lambda fl: fl.kind != "ramp")
-            ny, nx = grid.z_grid.shape
-            xs = grid.x0 + (np.arange(nx) + 0.5) * grid.cell_m
-            ys = grid.y0 + (np.arange(ny) + 0.5) * grid.cell_m
-            gx, gy = np.meshgrid(xs, ys)
-            return fine.sample(mask, gx, gy)
-
-        walkable = walk(self.cfg.camera_wall_clearance_m)
-        if not walkable.any():
-            walkable = walk(0.45)
+        walkway = self.level.walkway(wall_clearance_m=self.cfg.camera_wall_clearance_m, flight_clearance_m=self.cfg.camera_flight_clearance_m)
+        shapely.prepare(walkway)
+        ny, nx = grid.z_grid.shape
+        gx, gy = np.meshgrid(grid.x0 + (np.arange(nx) + 0.5) * grid.cell_m, grid.y0 + (np.arange(ny) + 0.5) * grid.cell_m)
+        walkable = np.asarray(shapely.contains_xy(walkway, gx, gy), dtype=bool)
         cams = plan_medial_cameras(walkable, grid.x0, grid.y0, grid.cell_m, grid, spacing_m=self.cfg.camera_spacing_m, eye_height_m=self.cfg.eye_height_m, pitch_deg=self.cfg.pitch_deg, image_size=self.cfg.image_size, fov_deg=self.cfg.fov_deg)
         self.summary.cameras = len(cams)
         self.log(f"  {len(cams)} virtual cameras at {len({c.spot_idx for c in cams})} spots")
@@ -630,22 +637,6 @@ class ScanDetector:
             meta.append((float(scores[mi]), labels[mi], _jpeg(outlined), raw))
         return masks, meta
 
-    def _filter_candidates(self, cands: list[SegmentedObject3D]) -> list[SegmentedObject3D]:
-        """Drop candidates centred outside the zones (grown by ``floor_containment_m``) and thin, tall, long wall slices."""
-        fine = Raster.covering(self.level.bounds(), 0.1)
-        inside = zones_mask(self.level, fine, self.cfg.floor_containment_m) if self.level.zones else None
-        out = []
-        for c in cands:
-            if inside is not None and not bool(fine.sample(inside, np.array([c.cx]), np.array([c.cy]))[0]):
-                continue
-            if max(c.width, c.depth) > 3.2 and min(c.width, c.depth) < 0.14 and c.height > 2.15:
-                continue
-            out.append(c)
-        if len(out) != len(cands):
-            self.log(f"  {len(cands) - len(out)} candidates off the floor or wall slices dropped")
-        self.summary.candidates = len(out)
-        return out
-
     def _pick_crops(self, cand: SegmentedObject3D, observations: Sequence[MaskObservation2D], crops: Sequence[_ViewCrops], ortho: np.ndarray, raster: Raster) -> tuple[list[np.ndarray], list[np.ndarray]]:
         """Up to three views (two may share a camera spot, then one per spot), best score times log size first, and a top-down patch."""
         members = sorted(cand.member_ids, key=lambda m: crops[m].score * math.log1p(crops[m].n_gaussians), reverse=True)
@@ -678,7 +669,8 @@ class ScanDetector:
             row["priors"] = priors[c.cand_id]
             row["dist_long_wall_m"] = self._dist_long_wall(c)
             rows.append(row)
-        np.savez_compressed(self.work_dir / "candidates_gaussians.npz", **{c.cand_id: c.gaussian_ids for c in cands})
+        ids: dict[str, Any] = {c.cand_id: c.gaussian_ids for c in cands}
+        np.savez_compressed(self.work_dir / "candidates_gaussians.npz", **ids)
         doc = {"cameras": self.summary.cameras, "views_kept": self.summary.views_kept, "masks_lifted": self.summary.masks_lifted, "candidates": rows}
         (self.work_dir / "candidates.json").write_text(json.dumps(doc, indent=1), encoding="utf-8")
 
@@ -702,8 +694,11 @@ class ScanDetector:
         return cands, crops, priors
 
     def _dist_long_wall(self, cand: SegmentedObject3D) -> float:
-        d = float(segment_distances(np.array([[cand.cx, cand.cy]]), self.level.long_wall_segments())[0])
-        return round(d, 3) if math.isfinite(d) else 99.0
+        import shapely
+
+        if self._long_walls is None:
+            self._long_walls = self.level.long_walls()
+        return 99.0 if self._long_walls.is_empty else round(float(self._long_walls.distance(shapely.Point(cand.cx, cand.cy))), 3)
 
     # -- grounding and world ----------------------------------------------------------------------------------------
 
@@ -719,7 +714,7 @@ class ScanDetector:
             facts = CandidateFacts(num_gaussians=len(cand.gaussian_ids), dist_long_wall_m=self._dist_long_wall(cand), priors=priors.get(cand.cand_id, {}))
             user = user_prompt(cand, facts)
             sha = prompt_sha256(system, user)
-            rec = audit.get(cand.cand_id)
+            rec: dict[str, Any] | None = audit.get(cand.cand_id)
             if rec is None or rec.get("prompt_sha") != sha or rec.get("model") != vlm.model:
                 raw = vlm.complete(system, user, images)
                 rec = {"cand_id": cand.cand_id, "model": vlm.model, "prompt_sha": sha, "reply": raw}
@@ -765,6 +760,9 @@ class ScanDetector:
             base = self.post_config or SplatSegmentConfig()
             post_cfg = SplatSegmentConfig(**{**asdict(base), "scan_object_name": self.summary.scan_object, "skip_object_names": tuple(preexisting), "dry_run": False})
             self.summary.post = run_splat_world_pipeline(self.out_world, config=post_cfg)
+            missing = unresolved_wall_kinds(self.out_world, self.cfg.level_index)
+            if missing:
+                raise ValueError(f"the written world's walls use kinds Arena cannot resolve: {missing}")
 
     def _write_world(self, carved: Sequence[Any], tactile: Sequence[dict[str, Any]]) -> None:
         wpath = self.out_world / "world.yaml"
@@ -822,28 +820,6 @@ def _brighten(rgb: np.ndarray) -> np.ndarray:
     from arena_assets.impl.splat_segment.grounding import auto_brighten_rgb
 
     return auto_brighten_rgb(rgb)
-
-
-def _strip_crops(rgb: np.ndarray, pts: Sequence[tuple[float, float]], raster: Raster, half_px: int = 28) -> list[np.ndarray]:
-    """56 x 56 px orthomosaic crops at up to five spots along a strip polyline."""
-    seg = np.asarray(pts, dtype=np.float64)
-    if len(seg) < 2:
-        return []
-    lens = np.hypot(*np.diff(seg, axis=0).T)
-    total = float(lens.sum())
-    n = min(5, max(1, int(total // 1.5) + 1))
-    cum = np.concatenate([[0.0], np.cumsum(lens)])
-    h, w = rgb.shape[:2]
-    out = []
-    for d in np.linspace(min(0.35, total * 0.25), max(0.0, total - 0.35), n):
-        k = int(np.clip(np.searchsorted(cum, d) - 1, 0, len(lens) - 1))
-        t = (d - cum[k]) / max(lens[k], 1e-9)
-        x, y = seg[k] + t * (seg[k + 1] - seg[k])
-        col, row = raster.pixel(float(x), float(y))
-        c0, c1, r0, r1 = max(0, col - half_px), min(w, col + half_px), max(0, row - half_px), min(h, row + half_px)
-        if c1 - c0 >= 32 and r1 - r0 >= 32:
-            out.append(rgb[r0:r1, c0:c1])
-    return out
 
 
 def _topdown_patch(cand: SegmentedObject3D, ortho: np.ndarray, raster: Raster, half_m: float = 1.8) -> np.ndarray | None:
