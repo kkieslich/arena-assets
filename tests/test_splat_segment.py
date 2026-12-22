@@ -484,6 +484,76 @@ def test_watertight_wall_protrusion_flattening() -> None:
     assert bool(mask[wall_row, bench_col])
 
 
+def test_flattened_walls_grow_the_zones_over_the_freed_floor() -> None:
+    pytest.importorskip("shapely")
+    from arena_assets.impl.splat_segment import CarvedFootprint2D, WallChain2D, flatten_carved_wall_protrusions
+    from arena_assets.impl.splat_segment.walls import grow_zones_over_flattened_walls
+
+    # The room's floor zone follows the wall around the bench bulge; a pillar island sits inside the zone
+    room = ((0.0, 0.0), (3.0, 0.0), (3.0, 0.55), (4.6, 0.55), (4.6, 0.0), (8.0, 0.0), (8.0, 6.0), (0.0, 6.0))
+    walls = [WallChain2D(path=room), WallChain2D(path=((6.0, 3.0), (6.6, 3.0), (6.6, 3.6), (6.0, 3.6)))]
+    feet = [CarvedFootprint2D(name="bench", cx=3.8, cy=0.28, width=1.65, depth=0.56), CarvedFootprint2D(name="cart", cx=6.3, cy=3.3, width=0.7, depth=0.7)]
+    rep = flatten_carved_wall_protrusions(walls, feet, margin=0.14)
+    assert len(rep.changed) == 2  # the bulge flattened, the island dropped
+
+    zones, added = grow_zones_over_flattened_walls([list(room)], rep.changed)
+    assert abs(added - 1.6 * 0.55) < 1e-3  # the bench pocket joins the room; the island was floor of the zone already
+    import shapely
+
+    grown = shapely.Polygon(zones[0])
+    assert grown.contains(shapely.Point(3.8, 0.28))
+    assert abs(grown.area - 48.0) < 1e-3
+
+
+def test_pipeline_renders_the_map_from_its_zones_and_walls(tmp_path: Path) -> None:
+    pytest.importorskip("shapely")
+    pytest.importorskip("arena_simulation_setup")
+    import yaml
+    from PIL import Image
+
+    from arena_assets.impl.splat_segment.pipeline import SplatSegmentConfig, render_world_maps, run_splat_world_pipeline
+    from arena_simulation_setup.tree.World import WorldView
+
+    room = [[0.0, 0.0], [3.0, 0.0], [3.0, 0.55], [4.6, 0.55], [4.6, 0.0], [8.0, 0.0], [8.0, 6.0], [0.0, 6.0]]
+    world = {
+        "format": "arena-world/2",
+        "levels": [
+            {
+                "id": "0",
+                "zones": [{"name": "room", "polygon": room}],
+                "walls": [{"path": room, "closed": True, "kind": "scan_boundary"}],
+                "objects": [{"name": "bench_001", "model": "bench_001", "pose": [3.8, 0.28, 0.0, 0.0, 0.0, 0.0]}],
+            }
+        ],
+    }
+    src = tmp_path / "src"
+    (src / "assets" / "Common" / "Object" / "bench_001").mkdir(parents=True)
+    (src / "assets" / "Common" / "Object" / "bench_001" / "annotation.yaml").write_text(yaml.safe_dump({"bounding_box": [[-0.825, 0.825], [-0.28, 0.28], [0.0, 0.45]], "tags": ["kind::bench", "mount::floor"]}), encoding="utf-8")
+    (src / "world.yaml").write_text(yaml.safe_dump(world, sort_keys=False), encoding="utf-8")
+    render_world_maps(src)
+    meta = yaml.safe_load((src / "map" / "0.yaml").read_text(encoding="utf-8"))
+
+    def free_at(world_dir: Path, x: float, y: float) -> bool:
+        img = np.asarray(Image.open(world_dir / "map" / "0.png").convert("L"))
+        col = int((x - meta["origin"][0]) / meta["resolution"])
+        row = img.shape[0] - 1 - int((y - meta["origin"][1]) / meta["resolution"])
+        return int(img[row, col]) >= 200
+
+    assert not free_at(src, 3.8, 0.28)
+
+    out = tmp_path / "out"
+    summary = run_splat_world_pipeline(src, out_world=out, config=SplatSegmentConfig(scan_object_name="none", skip_object_names=(), orient_faces=False, subtract_background=False))
+    assert summary.flattened_bulges == 1
+    assert abs(summary.zone_area_added_m2 - 1.6 * 0.55) < 1e-3
+    assert free_at(out, 3.8, 0.28)
+
+    # The written map is exactly a render of the written world.yaml
+    png = (out / "map" / "0.png").read_bytes()
+    view = WorldView(out)
+    view.save(view.load(), map_only=True, validate=False)
+    assert (out / "map" / "0.png").read_bytes() == png
+
+
 def test_dynamic_asa_vocab_31_kinds_and_table_demand_neutrality() -> None:
     from arena_assets.impl.splat_segment.grounding import (
         VALID_ASA_KINDS,

@@ -286,7 +286,7 @@ SCAN is never written to. WORLD is a copy of it with:
 
 - each object as its own bundle `assets/Common/Object/<label>_<nnn>/` (Gaussians, cropped collider, `annotation.yaml` with ASA tags), placed in `world.yaml` `objects:` facing open floor, and named in `kg.yaml` when there is one;
 - the 0.30 m tactile strips as `tactile_paths:` of the level;
-- the objects subtracted from the scan splat and its collider, and the walls flattened, as `splat-segment` does without `--detect`.
+- the objects subtracted from the scan splat and its collider, and the walls flattened, as `splat-segment` does without `--detect`. Where a wall bent around an object, it now runs straight and the floor it freed joins the zone next to it. `map/<level>.png` is then rendered again from the zones and walls, the way Arena renders it, so the map always matches world.yaml.
 
 `flowedit build WORLD` and `flowedit demand WORLD --propose` take it from there.
 
