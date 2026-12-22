@@ -43,8 +43,7 @@ from arena_assets.impl.splat_segment.walls import (
     CarvedFootprint2D,
     WallChain2D,
     flatten_carved_wall_protrusions,
-    point_in_obb,
-    rasterize_wall_strokes_mask,
+    grow_zones_over_flattened_walls,
 )
 
 
@@ -82,6 +81,7 @@ class SplatSegmentSummary:
     walls_after: int
     flattened_bulges: int
     dropped_wall_loops: int
+    zone_area_added_m2: float
     tactile_polylines: int
     dry_run: bool
 
@@ -118,6 +118,19 @@ def _pose_to_matrix4(x: float, y: float, z: float, yaw: float) -> np.ndarray:
         ],
         dtype=np.float64,
     )
+
+
+def render_world_maps(world_dir: Path) -> None:
+    """Render every level's ``map/<level>.png`` and ``.yaml`` from the world's zones and walls, as Arena does.
+
+    The map is always a render of world.yaml, never edited on its own, so a world re-rendered later gets the same map.
+    """
+    try:
+        from arena_simulation_setup.tree.World import WorldView
+    except ImportError as e:
+        raise RuntimeError("rendering the maps of a changed world needs arena_simulation_setup from the Arena workspace") from e
+    view = WorldView(world_dir)
+    view.save(view.load(), map_only=True, validate=False)
 
 
 def _build_map_free_probe(world_dir: Path) -> FloorFreeFn | None:
@@ -390,6 +403,8 @@ def run_splat_world_pipeline(
     walls_after = walls_before
     flattened_bulges = 0
     dropped_loops = 0
+    zone_area_added = 0.0
+    walls_changed = False
     if cfg.flatten_walls and wall_chains and floor_footprints:
         w_rep = flatten_carved_wall_protrusions(wall_chains, floor_footprints, margin=cfg.wall_margin_m)
         walls_after = len(w_rep.walls)
@@ -397,42 +412,14 @@ def run_splat_world_pipeline(
         dropped_loops = w_rep.dropped_loops
         if not cfg.dry_run:
             level0["walls"] = [{"path": [[round(float(x), 4), round(float(y), 4)] for x, y in wc.path], "closed": wc.closed, "kind": wc.kind} for wc in w_rep.walls]
-            map_yaml = active_dir / "map" / "0.yaml"
-            if map_yaml.is_file():
-                meta = yaml.safe_load(map_yaml.read_text(encoding="utf-8"))
-                if isinstance(meta, dict):
-                    map_png = active_dir / "map" / str(meta.get("image", "0.png"))
-                    if map_png.is_file():
-                        Image.MAX_IMAGE_PIXELS = None
-                        img_arr = np.asarray(Image.open(map_png))
-                        gray = img_arr[:, :, 0].copy() if img_arr.ndim == 3 else img_arr.copy()
-                        h_px, w_px = gray.shape
-                        res = float(meta.get("resolution", 0.05))
-                        origin = meta.get("origin", [0.0, 0.0, 0.0])
-                        ox0, oy0 = float(origin[0]), float(origin[1])
-                        for fp in floor_footprints:
-                            hx, hy = fp.half_extents(cfg.wall_margin_m + 0.02)
-                            rad = math.hypot(hx, hy) + 0.10
-                            c0 = max(0, int((fp.cx - rad - ox0) / res))
-                            c1 = min(w_px - 1, int((fp.cx + rad - ox0) / res) + 1)
-                            r0 = max(0, h_px - 1 - int((fp.cy + rad - oy0) / res) - 1)
-                            r1 = min(h_px - 1, h_px - 1 - int((fp.cy - rad - oy0) / res) + 1)
-                            for r_i in range(r0, r1 + 1):
-                                wy = oy0 + (h_px - 1 - r_i + 0.5) * res
-                                for c_i in range(c0, c1 + 1):
-                                    wx = ox0 + (c_i + 0.5) * res
-                                    if point_in_obb((wx, wy), fp, margin=cfg.wall_margin_m + 0.02):
-                                        gray[r_i, c_i] = 255
-                        strokes = rasterize_wall_strokes_mask(
-                            w_rep.walls,
-                            origin_xy=(ox0, oy0),
-                            resolution=res,
-                            width_px=w_px,
-                            height_px=h_px,
-                        )
-                        gray[strokes] = 0
-                        out_img = np.stack([gray, gray, gray], axis=-1) if img_arr.ndim == 3 else gray
-                        Image.fromarray(out_img).save(map_png)
+            zones_raw = level0.get("zones")
+            zone_dicts: list[dict[str, object]] = [z for z in zones_raw if isinstance(z, dict)] if isinstance(zones_raw, list) else []
+            rings = [[(float(pt[0]), float(pt[1])) for pt in poly] if isinstance(poly := z.get("polygon"), list) else [] for z in zone_dicts]
+            grown, zone_area_added = grow_zones_over_flattened_walls(rings, w_rep.changed)
+            for z, ring, before in zip(zone_dicts, grown, rings, strict=True):
+                if ring and ring != before:
+                    z["polygon"] = [[round(x, 4), round(y, 4)] for x, y in ring]
+            walls_changed = bool(w_rep.changed)
 
     tactile_count = 0
     if tactile_ortho_png is not None and tactile_ortho_png.is_file():
@@ -459,6 +446,8 @@ def run_splat_world_pipeline(
 
     if not cfg.dry_run:
         world_yaml_path.write_text(yaml.safe_dump(world_doc, sort_keys=False), encoding="utf-8")
+        if walls_changed and (active_dir / "map").is_dir():
+            render_world_maps(active_dir)
 
     return SplatSegmentSummary(
         world_dir=active_dir,
@@ -475,6 +464,7 @@ def run_splat_world_pipeline(
         walls_after=walls_after,
         flattened_bulges=flattened_bulges,
         dropped_wall_loops=dropped_loops,
+        zone_area_added_m2=round(zone_area_added, 4),
         tactile_polylines=tactile_count,
         dry_run=cfg.dry_run,
     )

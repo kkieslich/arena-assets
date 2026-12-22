@@ -5,9 +5,13 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
 from numpy.typing import NDArray
+
+if TYPE_CHECKING:
+    from shapely.geometry.base import BaseGeometry
 
 Point2D = tuple[float, float]
 _DEFAULT_TARGET_KINDS: frozenset[str] = frozenset({"scan_boundary"})
@@ -55,6 +59,8 @@ class WallFlattenReport:
     walls: tuple[WallChain2D, ...]
     dropped_loops: int
     flattened_bulges: int
+    changed: tuple[tuple[WallChain2D, WallChain2D | None], ...] = ()
+    """Each wall that changed, before and after (``None`` when it was dropped)."""
 
 
 def _world_to_obb_local(pt: Point2D, obb: CarvedFootprint2D) -> Point2D:
@@ -341,6 +347,7 @@ def flatten_carved_wall_protrusions(
     dropped = 0
     flattened = 0
     result: list[WallChain2D] = []
+    edits: list[tuple[WallChain2D, WallChain2D | None]] = []
 
     for wall in walls:
         if wall.kind not in target_kinds:
@@ -364,8 +371,74 @@ def flatten_carved_wall_protrusions(
             cur = nxt
         if cur is not None:
             result.append(cur)
+        if cur != wall:
+            edits.append((wall, cur))
 
-    return WallFlattenReport(walls=tuple(result), dropped_loops=dropped, flattened_bulges=flattened)
+    return WallFlattenReport(walls=tuple(result), dropped_loops=dropped, flattened_bulges=flattened, changed=tuple(edits))
+
+
+def grow_zones_over_flattened_walls(
+    zones: Sequence[Sequence[Point2D]],
+    changed: Sequence[tuple[WallChain2D, WallChain2D | None]],
+    *,
+    min_area_m2: float = 1e-4,
+) -> tuple[list[list[Point2D]], float]:
+    """Zone polygons grown over the floor that flattened walls freed, and the area added; the other zones as given.
+
+    A freed pocket is the area between a wall before and after flattening (the bulge it had around a carved object).
+    The part of it outside every zone joins the zone it shares the longest edge with, so the zones and the walls keep
+    describing the same walkable floor and a map rendered from them shows it free. A pocket that touches no zone is
+    left out.
+    """
+    import shapely
+
+    polys = [shapely.make_valid(shapely.Polygon(z)) if len(z) >= 3 else shapely.Polygon() for z in zones]
+    grown_ids: set[int] = set()
+    added = 0.0
+    for before, after in changed:
+        pockets = _freed_pockets(before, after)
+        for pocket in shapely.get_parts(pockets):
+            covered = shapely.union_all([p for p in polys if not p.is_empty])
+            outside = shapely.difference(pocket, covered) if not covered.is_empty else pocket
+            if outside.area < min_area_m2:
+                continue
+            edge = [shapely.intersection(outside.boundary, p.buffer(1e-3)).length if not p.is_empty else 0.0 for p in polys]
+            best = max(range(len(polys)), key=lambda i: edge[i], default=None)
+            if best is None or edge[best] <= 1e-6:
+                continue
+            grown = shapely.union(polys[best], outside.buffer(1e-6)).buffer(-1e-6)
+            if isinstance(grown, shapely.MultiPolygon):
+                grown = max(grown.geoms, key=lambda g: g.area)
+            if isinstance(grown, shapely.Polygon) and not grown.is_empty:
+                added += grown.area - polys[best].area
+                polys[best] = grown
+                grown_ids.add(best)
+    out: list[list[Point2D]] = []
+    for i, (p, zone) in enumerate(zip(polys, zones, strict=True)):
+        if i in grown_ids and isinstance(p, shapely.Polygon):
+            ring = shapely.remove_repeated_points(shapely.set_precision(p, 1e-4)).exterior
+            out.append([(float(x), float(y)) for x, y in list(ring.coords)[:-1]])
+        else:
+            out.append([(float(x), float(y)) for x, y in zone])
+    return out, added
+
+
+def _freed_pockets(before: WallChain2D, after: WallChain2D | None) -> BaseGeometry:
+    """The area between a wall before and after flattening: the symmetric difference of the rings for a closed wall,
+    the faces the two polylines enclose for an open one, the whole ring for a dropped closed wall."""
+    import shapely
+
+    if before.closed and len(before.path) >= 3:
+        ring_before = shapely.make_valid(shapely.Polygon(before.path))
+        if after is None or len(after.path) < 3:
+            return ring_before
+        return shapely.symmetric_difference(ring_before, shapely.make_valid(shapely.Polygon(after.path)))
+    lines = [shapely.LineString(before.path)] if len(before.path) >= 2 else []
+    if after is not None and len(after.path) >= 2:
+        lines.append(shapely.LineString(after.path))
+    if not lines:
+        return shapely.GeometryCollection()
+    return shapely.union_all(list(shapely.get_parts(shapely.polygonize(shapely.get_parts(shapely.union_all(lines))))))
 
 
 def rasterize_wall_strokes_mask(
