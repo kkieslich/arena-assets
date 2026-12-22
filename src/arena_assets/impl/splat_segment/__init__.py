@@ -42,6 +42,7 @@ from arena_assets.impl.splat_segment.lifting import (
 from arena_assets.impl.splat_segment.pipeline import (
     SplatSegmentConfig,
     SplatSegmentSummary,
+    ground_and_carve_candidates,
     run_splat_world_pipeline,
     segment_multiview_and_carve,
 )
@@ -94,6 +95,7 @@ __all__ = [
     "extract_tactile_polylines",
     "flatten_carved_wall_protrusions",
     "fuse_multiview_clusters",
+    "ground_and_carve_candidates",
     "lift_view_masks",
     "orient_candidate_face_pos_y",
     "oriented_bbox_2d",

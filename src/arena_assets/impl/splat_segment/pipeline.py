@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import shutil
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -32,6 +32,7 @@ from arena_assets.impl.splat_segment.grounding import (
 from arena_assets.impl.splat_segment.lifting import (
     ClusterConfig,
     MaskObservation2D,
+    SegmentedObject3D,
     fuse_multiview_clusters,
 )
 from arena_assets.impl.splat_segment.tactile import (
@@ -147,6 +148,46 @@ def _build_map_free_probe(world_dir: Path) -> FloorFreeFn | None:
     return _is_free
 
 
+def ground_and_carve_candidates(
+    candidates: Sequence[SegmentedObject3D],
+    source_usd: Path,
+    assets_object_root: Path,
+    ground_fn: VlmGroundingFn,
+    *,
+    walls: Sequence[WallChain2D] = (),
+    is_free_fn: FloorFreeFn | None = None,
+    source_collider_mesh: Path | None = None,
+    world_T_source: np.ndarray | None = None,
+    crops_fn: Callable[[SegmentedObject3D], Sequence[np.ndarray]] | None = None,
+    first_index: int = 1,
+) -> list[CarvedBundleResult]:
+    """Ground each 3D candidate's ASA semantics and carve the discrete objects into bundles, numbered from ``first_index``.
+
+    ``ground_fn`` gets the candidate and the views ``crops_fn`` picks for it (none without ``crops_fn``).
+    """
+    carved: list[CarvedBundleResult] = []
+    idx = first_index
+    for cand in candidates:
+        resp = ground_fn(cand, crops_fn(cand) if crops_fn is not None else ())
+        sem = parse_vlm_grounding_json(resp, cand) if isinstance(resp, str) else resp
+        if not sem.is_discrete_object:
+            continue
+        bundle = carve_and_annotate_splat_object(
+            source_usd=source_usd,
+            assets_object_root=assets_object_root,
+            candidate=cand,
+            semantics=sem,
+            index=idx,
+            source_collider_mesh=source_collider_mesh,
+            world_T_source=world_T_source,
+            walls=walls,
+            is_free_fn=is_free_fn,
+        )
+        carved.append(bundle)
+        idx += 1
+    return carved
+
+
 def segment_multiview_and_carve(
     source_usd: Path,
     assets_object_root: Path,
@@ -170,27 +211,16 @@ def segment_multiview_and_carve(
         floor_z_per_gaussian=floor_z_per_gaussian,
         config=cluster_cfg,
     )
-    carved: list[CarvedBundleResult] = []
-    idx = 1
-    for cand in clusters:
-        resp = ground_fn(cand, ())
-        sem = parse_vlm_grounding_json(resp, cand) if isinstance(resp, str) else resp
-        if not sem.is_discrete_object:
-            continue
-        bundle = carve_and_annotate_splat_object(
-            source_usd=source_usd,
-            assets_object_root=assets_object_root,
-            candidate=cand,
-            semantics=sem,
-            index=idx,
-            source_collider_mesh=source_collider_mesh,
-            world_T_source=world_T_source,
-            walls=walls,
-            is_free_fn=is_free_fn,
-        )
-        carved.append(bundle)
-        idx += 1
-    return carved
+    return ground_and_carve_candidates(
+        clusters,
+        source_usd,
+        assets_object_root,
+        ground_fn,
+        walls=walls,
+        is_free_fn=is_free_fn,
+        source_collider_mesh=source_collider_mesh,
+        world_T_source=world_T_source,
+    )
 
 
 def run_splat_world_pipeline(

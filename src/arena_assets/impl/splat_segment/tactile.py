@@ -1,40 +1,54 @@
-"""Scan-agnostic top-down 0.30 m 4-rib tactile paving extraction via compact-support Gabor quadrature and orientation-consistent graph linking."""
+"""Find 0.30 m four-rib tactile guidance strips on a 2 cm/px top-down floor orthomosaic.
+
+1. A 12-orientation bank of compact 4-rib Gabor quadrature filters (7.8 cm rib pitch) scored over three disjoint
+   sub-bands of the strip against its smooth flanks; dark striped granite borders and single grout seams score zero.
+2. Hysteresis on that response, skeleton tracing, and splitting where the skeleton leaves the rib direction
+   (``|cos| >= 0.85``), with short corner bevels snapped to sharp corners.
+3. A zero-shot image check of each piece (``semantic_scorer``) unless its rib response alone is strong.
+4. Linking: collinear spines bridged across gaps the rib response confirms, open ends followed along weak ribs,
+   L and T junctions closed, overlaps removed, and isolated short pieces pruned.
+
+Needs torch, OpenCV, shapely, and scikit-image (``pip install './src[detect]'``).
+"""
 
 from __future__ import annotations
 
-import collections
 import importlib.util
 import math
 from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING, Any
 
 import attrs
 import numpy as np
 
+if TYPE_CHECKING:
+    from shapely.geometry.base import BaseGeometry
+
+N_ANGLES = 12
+PIXEL_M = 0.02
+"""The filter bank is tuned in pixels of this size."""
+
 
 @attrs.frozen
 class TactileConfig:
-    """Configurable geometric and photometric parameters for top-down multi-rib tactile paving extraction."""
+    """Tunable limits of tactile strip extraction; the defaults are the ones tuned on a full station scan."""
 
-    pixel_m: float = 0.02
+    pixel_m: float = PIXEL_M
     strip_width_m: float = 0.30
-    rib_wavelength_m: float = 0.078
-    n_angles: int = 12
-    min_strip_lum_ratio: float = 0.78
-    min_crest_lum_ratio: float = 0.885
-    max_saturation: float = 0.25
     min_rib_alignment_cos: float = 0.85
-    min_seed_span_m: float = 0.60
-    min_spine_length_m: float = 3.60
-    min_backbone_length_m: float = 4.20
-    max_bridge_gap_m: float = 18.0
-    junction_snap_m: float = 4.60
-    simplify_tol_m: float = 0.06
+    min_mean_rib_score: float = 0.415
     min_semantic_prob: float = 0.40
+    wall_buffer_m: float = 0.18
+    min_spine_length_m: float = 3.60
+    """Shorter pieces survive only when both ends lie near two different spines this long."""
+    min_backbone_length_m: float = 4.20
+    min_backbone_span_m: float = 3.80
+    """A connected group of strips stays when its total length or its extent reaches these."""
 
 
 @attrs.frozen
 class TactilePolyline:
-    """One extracted floor tactile guidance polyline in world coordinates."""
+    """One tactile guidance strip in world coordinates."""
 
     name: str
     path: list[tuple[float, float]]
@@ -45,414 +59,143 @@ class TactilePolyline:
     semantic_prob: float = 1.0
 
 
-SemanticPatchScorer = Callable[[np.ndarray, Sequence[tuple[float, float]]], float]
+SemanticPatchScorer = Callable[[Sequence[np.ndarray]], float]
+"""Probability that RGB orthomosaic crops centred on a strip show tactile paving."""
 WallSegment2D = tuple[tuple[float, float], tuple[float, float]]
 
-
-def _box_mean_2d(arr: np.ndarray, radius: int) -> np.ndarray:
-    """Exact 2D box-filter mean of radius `r` (`(2r+1)x(2r+1)` window) via integral images in pure NumPy."""
-    if radius <= 0:
-        return arr.astype(np.float32, copy=True)
-    h, w = arr.shape
-    k = 2 * radius + 1
-    padded = np.pad(arr.astype(np.float64), radius, mode="edge")
-    integ = np.pad(padded, ((1, 0), (1, 0)), mode="constant").cumsum(axis=0).cumsum(axis=1)
-    sums = integ[k : k + h, k : k + w] - integ[:h, k : k + w] - integ[k : k + h, :w] + integ[:h, :w]
-    return (sums / float(k * k)).astype(np.float32)
+_Coords = list[list[float]]
 
 
-def _max_filter_float_2d(arr: np.ndarray, radius: int) -> np.ndarray:
-    """2D maximum filter of square radius `r` on a float32 image in pure NumPy."""
-    if radius <= 0:
-        return arr.astype(np.float32, copy=True)
-    h, w = arr.shape
-    padded = np.pad(arr.astype(np.float32), radius, mode="edge")
-    out = arr.astype(np.float32, copy=True)
-    for dy in range(2 * radius + 1):
-        for dx in range(2 * radius + 1):
-            out = np.maximum(out, padded[dy : dy + h, dx : dx + w])
-    return out
+def _require_deps() -> None:
+    missing = [m for m in ("torch", "cv2", "shapely", "skimage") if importlib.util.find_spec(m) is None]
+    if missing:
+        raise ImportError(f"tactile strip extraction needs {', '.join(missing)}: pip install './src[detect]'")
 
 
-def _max_filter_2d(mask: np.ndarray, radius: int) -> np.ndarray:
-    """Binary 2D dilation with square radius `r` via separable box sum."""
-    if radius <= 0:
-        return mask.copy()
-    return _box_mean_2d(mask.astype(np.float32), radius) > 1e-6
+def compute_tactile_rib_response(rgb_img: np.ndarray, valid_floor: np.ndarray, *, device: str | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """Per-pixel 4-rib strip response and the index ``k`` of its winning rib direction ``theta = k * pi / 12``.
 
-
-def _binary_close_2d(mask: np.ndarray, radius: int) -> np.ndarray:
-    """Binary morphological closing (dilation followed by erosion) with square radius `r`."""
-    if radius <= 0:
-        return mask.copy()
-    dil = _max_filter_2d(mask, radius)
-    return ~_max_filter_2d(~dil, radius)
-
-
-def _fft_conv2d(img: np.ndarray, kernel: np.ndarray) -> np.ndarray:
-    """Fast 2D spatial correlation (matching `F.conv2d` with replicate padding) via real FFT in pure NumPy."""
-    h, w = img.shape
-    kh, kw = kernel.shape
-    ph, pw = kh // 2, kw // 2
-    padded = np.pad(img.astype(np.float32), ((ph, ph), (pw, pw)), mode="edge")
-    oh, ow = padded.shape
-    fh = 1 << (oh + kh - 1).bit_length()
-    fw = 1 << (ow + kw - 1).bit_length()
-    f_img = np.fft.rfft2(padded, s=(fh, fw))
-    f_ker = np.fft.rfft2(kernel[::-1, ::-1].astype(np.float32), s=(fh, fw))
-    conv = np.fft.irfft2(f_img * f_ker, s=(fh, fw))
-    y0 = kh - 1
-    x0 = kw - 1
-    return conv[y0 : y0 + h, x0 : x0 + w].astype(np.float32)
-
-
-def compute_tactile_rib_response(
-    rgb_img: np.ndarray,
-    valid_floor: np.ndarray,
-    config: TactileConfig | None = None,
-    *,
-    device: str | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Compute multi-orientation compact-support 4-rib Gabor quadrature response map and winning rib angle index map.
-
-    Returns `(response_map, angle_index_map)` of shape `(H, W)`, where `angle_index_map` holds `k in [0, n_angles)`
-    corresponding to image-space rib direction `theta_k = k * pi / n_angles` (`u = x*cos(theta) + y*sin(theta)`).
-    Uses PyTorch GPU/CPU `conv2d` when `torch` is installed, with an equivalent pure-NumPy FFT fallback.
+    Responses outside ``valid_floor`` and on dark, unevenly lit, or coloured floor are zero. Convolutions run in
+    bfloat16 on ``device`` (the GPU when torch sees one).
     """
-    cfg = config or TactileConfig()
-    rgb = np.asarray(rgb_img, dtype=np.float32)
-    valid = np.asarray(valid_floor, dtype=bool)
-    h, w, _ = rgb.shape
-    scale = 0.02 / cfg.pixel_m
-    wavelength_px = cfg.rib_wavelength_m / cfg.pixel_m
-    omega = 2.0 * math.pi / wavelength_px
-    sigma_n = 1.30 / scale
-    sigma_u = 1.85 / scale
-    strip_scale = cfg.strip_width_m / 0.30
+    _require_deps()
+    import torch
+    import torch.nn.functional as F
 
-    if importlib.util.find_spec("torch") is not None:
-        import torch
-        import torch.nn.functional as F
+    h, w, _ = rgb_img.shape
+    dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
 
-        dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
-        rgb_t = torch.from_numpy(rgb).to(dev)
-        lum = (0.299 * rgb_t[..., 0] + 0.587 * rgb_t[..., 1] + 0.114 * rgb_t[..., 2]).unsqueeze(0).unsqueeze(0)
-        c_max = rgb_t.max(dim=-1).values
-        c_min = rgb_t.min(dim=-1).values
-        sat = ((c_max - c_min) / (c_max + 1e-4)).unsqueeze(0).unsqueeze(0)
+    rgb_f = torch.from_numpy(np.ascontiguousarray(rgb_img)).to(dev, dtype=torch.float32)
+    lum = (0.299 * rgb_f[..., 0] + 0.587 * rgb_f[..., 1] + 0.114 * rgb_f[..., 2]).unsqueeze(0).unsqueeze(0)
+    c_max = rgb_f.max(dim=-1).values
+    c_min = rgb_f.min(dim=-1).values
+    sat = ((c_max - c_min) / (c_max + 1e-4)).unsqueeze(0).unsqueeze(0)
+    del rgb_f, c_max, c_min
 
-        lum_ds = F.avg_pool2d(lum, kernel_size=4, stride=4) if min(h, w) >= 16 else lum
-        bg_ds = F.avg_pool2d(F.pad(lum_ds, (12, 12, 12, 12), mode="replicate"), kernel_size=25, stride=1)
-        lum_bg = F.interpolate(bg_ds, size=(h, w), mode="bilinear", align_corners=False)
+    # ~2 m background brightness, 0.30 m strip brightness, and the brightness of the rib crests
+    lum_ds = F.avg_pool2d(lum, kernel_size=4, stride=4)
+    bg_ds = F.avg_pool2d(F.pad(lum_ds, (12, 12, 12, 12), mode="replicate"), kernel_size=25, stride=1)
+    lum_bg = F.interpolate(bg_ds, size=(h, w), mode="bilinear", align_corners=False)
+    lum_15 = F.avg_pool2d(F.pad(lum, (7, 7, 7, 7), mode="replicate"), kernel_size=15, stride=1)
+    lum_crest = F.max_pool2d(F.pad(lum, (2, 2, 2, 2), mode="replicate"), kernel_size=5, stride=1)
+    lum_crest_15 = F.avg_pool2d(F.pad(lum_crest, (7, 7, 7, 7), mode="replicate"), kernel_size=15, stride=1)
+    del lum_ds, bg_ds, lum_crest
 
-        lum_15 = F.avg_pool2d(F.pad(lum, (7, 7, 7, 7), mode="replicate"), kernel_size=15, stride=1)
-        lum_crest = F.max_pool2d(F.pad(lum, (2, 2, 2, 2), mode="replicate"), kernel_size=5, stride=1)
-        lum_crest_15 = F.avg_pool2d(F.pad(lum_crest, (7, 7, 7, 7), mode="replicate"), kernel_size=15, stride=1)
+    # 7 x 7 px Gabor support (a 1-3 px seam cannot fill all three sub-bands), 23 x 23 band kernels at 4 cm
+    g7 = torch.arange(-3, 4, device=dev, dtype=torch.float32)
+    yy7, xx7 = torch.meshgrid(g7, g7, indexing="ij")
+    g23 = torch.arange(-11, 12, device=dev, dtype=torch.float32) * 2.0
+    yy23, xx23 = torch.meshgrid(g23, g23, indexing="ij")
 
-        g7 = torch.arange(-3, 4, device=dev, dtype=torch.float32) / scale
-        yy7, xx7 = torch.meshgrid(g7, g7, indexing="ij")
-        g23 = (torch.arange(-11, 12, device=dev, dtype=torch.float32) * 2.0) / scale
-        yy23, xx23 = torch.meshgrid(g23, g23, indexing="ij")
+    h2, w2 = h // 2, w // 2
+    lum_2 = F.avg_pool2d(lum, kernel_size=2, stride=2)
+    lum_15_2 = F.avg_pool2d(lum_15, kernel_size=2, stride=2)
+    lum_bg_2 = F.avg_pool2d(lum_bg, kernel_size=2, stride=2)
+    best_resp_2 = torch.zeros((h2, w2), device=dev, dtype=torch.float32)
+    best_ang_2 = torch.zeros((h2, w2), device=dev, dtype=torch.uint8)
 
-        pool2 = min(h, w) >= 8
-        h2, w2 = (h // 2, w // 2) if pool2 else (h, w)
-        lum_2 = F.avg_pool2d(lum, kernel_size=2, stride=2) if pool2 else lum
-        lum_15_2 = F.avg_pool2d(lum_15, kernel_size=2, stride=2) if pool2 else lum_15
-        lum_bg_2 = F.avg_pool2d(lum_bg, kernel_size=2, stride=2) if pool2 else lum_bg
-        best_resp_2 = torch.zeros((h2, w2), device=dev, dtype=torch.float32)
-        best_ang_2 = torch.zeros((h2, w2), device=dev, dtype=torch.uint8)
-        lum_pad = F.pad(lum, (3, 3, 3, 3), mode="replicate")
+    omega = 2.0 * math.pi / 3.90
+    sigma_n = 1.30
+    sigma_u = 1.85
+    lum_bf16 = F.pad(lum.to(torch.bfloat16), (3, 3, 3, 3), mode="replicate")
 
-        for k in range(cfg.n_angles):
-            theta = k * math.pi / cfg.n_angles
-            ux, uy = math.cos(theta), math.sin(theta)
-            nx, ny = -uy, ux
+    def unit(k: torch.Tensor) -> torch.Tensor:
+        k = k - k.mean()
+        return k / (k.abs().sum() + 1e-8)
 
-            u7 = xx7 * ux + yy7 * uy
-            n7 = xx7 * nx + yy7 * ny
-            env_par = torch.exp(-0.5 * ((n7 / sigma_n) ** 2 + (u7 / sigma_u) ** 2))
-            k_cos = env_par * torch.cos(omega * n7)
-            k_cos = (k_cos - k_cos.mean()) / (k_cos.abs().sum() + 1e-8)
-            k_sin = env_par * torch.sin(omega * n7)
-            k_sin = (k_sin - k_sin.mean()) / (k_sin.abs().sum() + 1e-8)
-
-            env_ort = torch.exp(-0.5 * ((u7 / sigma_n) ** 2 + (n7 / sigma_u) ** 2))
-            k_cos_o = env_ort * torch.cos(omega * u7)
-            k_cos_o = (k_cos_o - k_cos_o.mean()) / (k_cos_o.abs().sum() + 1e-8)
-            k_sin_o = env_ort * torch.sin(omega * u7)
-            k_sin_o = (k_sin_o - k_sin_o.mean()) / (k_sin_o.abs().sum() + 1e-8)
-
-            gk = torch.stack([k_cos, k_sin, k_cos_o, k_sin_o], dim=0).unsqueeze(1)
-            resp4 = F.conv2d(lum_pad, gk)
-            q_par = torch.hypot(resp4[:, 0:1], resp4[:, 1:2])
-            q_ort = torch.hypot(resp4[:, 2:3], resp4[:, 3:4])
-            e_rib = torch.clamp(q_par - 0.65 * q_ort, min=0.0)
-            e_rib_2 = F.avg_pool2d(e_rib, kernel_size=2, stride=2) if pool2 else e_rib
-
-            u23 = xx23 * ux + yy23 * uy
-            n23 = xx23 * nx + yy23 * ny
-            along_ok = u23.abs() <= 20.0
-            k_in_l = (along_ok & (n23 >= -7.8 * strip_scale) & (n23 <= -4.2 * strip_scale)).float()
-            k_ctr = (along_ok & (n23.abs() <= 2.2 * strip_scale)).float()
-            k_in_r = (along_ok & (n23 >= 4.2 * strip_scale) & (n23 <= 7.8 * strip_scale)).float()
-            k_out_l = (along_ok & (n23 >= -20.5 * strip_scale) & (n23 <= -10.0 * strip_scale)).float()
-            k_out_r = (along_ok & (n23 >= 10.0 * strip_scale) & (n23 <= 20.5 * strip_scale)).float()
-
-            kernels = torch.stack([k_in_l, k_ctr, k_in_r, k_out_l, k_out_r], dim=0)
-            kernels = kernels / (kernels.sum(dim=(-1, -2), keepdim=True) + 1e-8)
-            bands = F.conv2d(F.pad(e_rib_2, (11, 11, 11, 11), mode="replicate"), kernels.unsqueeze(1))[0]
-            e_in_l, e_ctr, e_in_r, e_out_l, e_out_r = bands[0], bands[1], bands[2], bands[3], bands[4]
-
-            flank_lums = F.conv2d(F.pad(lum_2, (11, 11, 11, 11), mode="replicate"), kernels[3:5].unsqueeze(1))[0]
-            lum_fl_l, lum_fl_r = flank_lums[0], flank_lums[1]
-
-            core = torch.minimum(e_ctr, torch.minimum(e_in_l, e_in_r))
-            fl_min = torch.minimum(e_out_l, e_out_r)
-            fl_max = torch.maximum(e_out_l, e_out_r)
-            score = torch.clamp(core - 1.15 * fl_min - 0.80 * fl_max, min=0.0)
-
-            is_wide_grating_or_dark_border = (fl_max > 0.65 * core) | ((lum_15_2[0, 0] < 0.905 * lum_bg_2[0, 0]) & (torch.minimum(lum_fl_l, lum_fl_r) < 0.885 * lum_bg_2[0, 0]) & (fl_max > 0.42 * core))
-            score = torch.where(is_wide_grating_or_dark_border, torch.zeros_like(score), score)
-            both_flanks_dark = torch.maximum(lum_fl_l, lum_fl_r) < (0.89 * lum_bg_2[0, 0])
-            score = torch.where(both_flanks_dark, score * 0.55, score)
-            score = score / (0.035 * lum_bg_2[0, 0] + 1.2)
-
-            better = score > best_resp_2
-            best_resp_2 = torch.where(better, score, best_resp_2)
-            best_ang_2 = torch.where(better, torch.tensor(k, device=dev, dtype=torch.uint8), best_ang_2)
-
-        best_resp = F.interpolate(best_resp_2[None, None], size=(h, w), mode="bilinear", align_corners=False)[0, 0]
-        best_ang = F.interpolate(best_ang_2[None, None].float(), size=(h, w), mode="nearest")[0, 0].to(torch.uint8)
-        valid_t = torch.from_numpy(valid).to(dev)
-        keep_mask = valid_t & (lum_bg[0, 0] >= 40.0) & (lum_15[0, 0] >= cfg.min_strip_lum_ratio * lum_bg[0, 0]) & (lum_crest_15[0, 0] >= cfg.min_crest_lum_ratio * lum_bg[0, 0]) & (sat[0, 0] < cfg.max_saturation)
-        best_resp = torch.where(keep_mask, best_resp, torch.zeros_like(best_resp))
-        return best_resp.cpu().numpy(), best_ang.cpu().numpy()
-
-    # Pure-NumPy FFT fallback for base CPU environments without `torch`
-    lum_np = (0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]).astype(np.float32)
-    c_max_np = rgb.max(axis=-1)
-    c_min_np = rgb.min(axis=-1)
-    sat_np = (c_max_np - c_min_np) / (c_max_np + 1e-4)
-
-    lum_bg_np = _box_mean_2d(lum_np, 48)
-    lum_15_np = _box_mean_2d(lum_np, 7)
-    lum_crest_15_np = _box_mean_2d(_max_filter_float_2d(lum_np, 2), 7)
-
-    g7_np = np.arange(-3, 4, dtype=np.float32) / scale
-    yy7_np, xx7_np = np.meshgrid(g7_np, g7_np, indexing="ij")
-    g45_np = np.arange(-22, 23, dtype=np.float32) / scale
-    yy45_np, xx45_np = np.meshgrid(g45_np, g45_np, indexing="ij")
-    best_resp_np = np.zeros((h, w), dtype=np.float32)
-    best_ang_np = np.zeros((h, w), dtype=np.uint8)
-
-    for k in range(cfg.n_angles):
-        theta = k * math.pi / cfg.n_angles
+    for k in range(N_ANGLES):
+        theta = k * math.pi / N_ANGLES
         ux, uy = math.cos(theta), math.sin(theta)
         nx, ny = -uy, ux
 
-        u7_np = xx7_np * ux + yy7_np * uy
-        n7_np = xx7_np * nx + yy7_np * ny
-        env_p = np.exp(-0.5 * ((n7_np / sigma_n) ** 2 + (u7_np / sigma_u) ** 2))
-        kc = env_p * np.cos(omega * n7_np)
-        kc = (kc - kc.mean()) / (np.abs(kc).sum() + 1e-8)
-        ks = env_p * np.sin(omega * n7_np)
-        ks = (ks - ks.mean()) / (np.abs(ks).sum() + 1e-8)
+        # Quadrature pair across the ribs, and the same pair along them to cancel isotropic texture
+        u7 = xx7 * ux + yy7 * uy
+        n7 = xx7 * nx + yy7 * ny
+        env_par = torch.exp(-0.5 * ((n7 / sigma_n) ** 2 + (u7 / sigma_u) ** 2))
+        env_ort = torch.exp(-0.5 * ((u7 / sigma_n) ** 2 + (n7 / sigma_u) ** 2))
+        gk = torch.stack([unit(env_par * torch.cos(omega * n7)), unit(env_par * torch.sin(omega * n7)), unit(env_ort * torch.cos(omega * u7)), unit(env_ort * torch.sin(omega * u7))], dim=0)
+        resp4 = F.conv2d(lum_bf16, gk.unsqueeze(1).to(torch.bfloat16)).float()
+        q_par = torch.hypot(resp4[:, 0:1], resp4[:, 1:2])
+        q_ort = torch.hypot(resp4[:, 2:3], resp4[:, 3:4])
+        e_rib = torch.clamp(q_par - 0.65 * q_ort, min=0.0)
+        e_rib_2 = F.avg_pool2d(e_rib, kernel_size=2, stride=2).to(torch.bfloat16)
+        del resp4, q_par, q_ort, e_rib
 
-        env_o = np.exp(-0.5 * ((u7_np / sigma_n) ** 2 + (n7_np / sigma_u) ** 2))
-        kco = env_o * np.cos(omega * u7_np)
-        kco = (kco - kco.mean()) / (np.abs(kco).sum() + 1e-8)
-        kso = env_o * np.sin(omega * u7_np)
-        kso = (kso - kso.mean()) / (np.abs(kso).sum() + 1e-8)
+        # Three disjoint sub-bands across the strip and the 0.20-0.41 m flanks, over a 0.80 m run
+        u23 = xx23 * ux + yy23 * uy
+        n23 = xx23 * nx + yy23 * ny
+        along_ok = u23.abs() <= 20.0
+        kernels = torch.stack(
+            [
+                (along_ok & (n23 >= -7.8) & (n23 <= -4.2)).float(),
+                (along_ok & (n23.abs() <= 2.2)).float(),
+                (along_ok & (n23 >= 4.2) & (n23 <= 7.8)).float(),
+                (along_ok & (n23 >= -20.5) & (n23 <= -10.0)).float(),
+                (along_ok & (n23 >= 10.0) & (n23 <= 20.5)).float(),
+            ],
+            dim=0,
+        )
+        kernels = kernels / (kernels.sum(dim=(-1, -2), keepdim=True) + 1e-8)
+        bands = F.conv2d(F.pad(e_rib_2, (11, 11, 11, 11), mode="replicate"), kernels.unsqueeze(1).to(torch.bfloat16))[0].float()
+        e_in_l, e_ctr, e_in_r, e_out_l, e_out_r = bands[0], bands[1], bands[2], bands[3], bands[4]
+        flank_lums = F.conv2d(F.pad(lum_2.to(torch.bfloat16), (11, 11, 11, 11), mode="replicate"), kernels[3:5].unsqueeze(1).to(torch.bfloat16))[0].float()
+        lum_fl_l, lum_fl_r = flank_lums[0], flank_lums[1]
 
-        qp = np.hypot(_fft_conv2d(lum_np, kc), _fft_conv2d(lum_np, ks))
-        qo = np.hypot(_fft_conv2d(lum_np, kco), _fft_conv2d(lum_np, kso))
-        e_rib_np = np.maximum(qp - 0.65 * qo, 0.0)
+        core = torch.minimum(e_ctr, torch.minimum(e_in_l, e_in_r))
+        fl_min = torch.minimum(e_out_l, e_out_r)
+        fl_max = torch.maximum(e_out_l, e_out_r)
+        score = torch.clamp(core - 1.15 * fl_min - 0.80 * fl_max, min=0.0)
 
-        u45 = xx45_np * ux + yy45_np * uy
-        n45 = xx45_np * nx + yy45_np * ny
-        along_ok = np.abs(u45) <= 20.0
-        k_in_l = (along_ok & (n45 >= -7.8 * strip_scale) & (n45 <= -4.2 * strip_scale)).astype(np.float32)
-        k_ctr = (along_ok & (np.abs(n45) <= 2.2 * strip_scale)).astype(np.float32)
-        k_in_r = (along_ok & (n45 >= 4.2 * strip_scale) & (n45 <= 7.8 * strip_scale)).astype(np.float32)
-        k_out_l = (along_ok & (n45 >= -20.5 * strip_scale) & (n45 <= -10.0 * strip_scale)).astype(np.float32)
-        k_out_r = (along_ok & (n45 >= 10.0 * strip_scale) & (n45 <= 20.5 * strip_scale)).astype(np.float32)
+        # Outer border of a dark striped block: the strip is dark and one flank lies inside the block
+        dark_border = (lum_15_2[0, 0] < 0.905 * lum_bg_2[0, 0]) & (torch.minimum(lum_fl_l, lum_fl_r) < 0.885 * lum_bg_2[0, 0]) & (fl_max > 0.42 * core)
+        score = torch.where(dark_border, torch.zeros_like(score), score)
+        # A slot between two dark blocks keeps only a strong response
+        score = torch.where(torch.maximum(lum_fl_l, lum_fl_r) < (0.89 * lum_bg_2[0, 0]), score * 0.55, score)
+        score = score / (0.035 * lum_bg_2[0, 0] + 1.2)
 
-        k_out_l_n = k_out_l / (k_out_l.sum() + 1e-8)
-        k_out_r_n = k_out_r / (k_out_r.sum() + 1e-8)
-        e_in_l = _fft_conv2d(e_rib_np, k_in_l / (k_in_l.sum() + 1e-8))
-        e_ctr = _fft_conv2d(e_rib_np, k_ctr / (k_ctr.sum() + 1e-8))
-        e_in_r = _fft_conv2d(e_rib_np, k_in_r / (k_in_r.sum() + 1e-8))
-        e_out_l = _fft_conv2d(e_rib_np, k_out_l_n)
-        e_out_r = _fft_conv2d(e_rib_np, k_out_r_n)
-        lum_fl_l = _fft_conv2d(lum_np, k_out_l_n)
-        lum_fl_r = _fft_conv2d(lum_np, k_out_r_n)
+        better = score > best_resp_2
+        best_resp_2 = torch.where(better, score, best_resp_2)
+        best_ang_2 = torch.where(better, torch.tensor(k, device=dev, dtype=torch.uint8), best_ang_2)
+        del e_rib_2, bands, flank_lums, score
 
-        core = np.minimum(e_ctr, np.minimum(e_in_l, e_in_r))
-        fl_min = np.minimum(e_out_l, e_out_r)
-        fl_max = np.maximum(e_out_l, e_out_r)
-        score = np.maximum(core - 1.15 * fl_min - 0.80 * fl_max, 0.0)
+    del lum_bf16, lum_2, lum_15_2, lum_bg_2
+    best_resp = F.interpolate(best_resp_2[None, None], size=(h, w), mode="bilinear", align_corners=False)[0, 0]
+    best_ang = F.interpolate(best_ang_2[None, None].float(), size=(h, w), mode="nearest")[0, 0].to(torch.uint8)
+    del best_resp_2, best_ang_2
 
-        is_wide_or_dark_np = (fl_max > 0.65 * core) | ((lum_15_np < 0.905 * lum_bg_np) & (np.minimum(lum_fl_l, lum_fl_r) < 0.885 * lum_bg_np) & (fl_max > 0.42 * core))
-        score = np.where(is_wide_or_dark_np, 0.0, score)
-        both_flanks_dark = np.maximum(lum_fl_l, lum_fl_r) < (0.89 * lum_bg_np)
-        score = np.where(both_flanks_dark, score * 0.55, score)
-        score = (score / (0.035 * lum_bg_np + 1.2)).astype(np.float32)
-
-        better_np = score > best_resp_np
-        best_resp_np = np.where(better_np, score, best_resp_np)
-        best_ang_np = np.where(better_np, np.uint8(k), best_ang_np)
-
-    keep_np = valid & (lum_bg_np >= 40.0) & (lum_15_np >= cfg.min_strip_lum_ratio * lum_bg_np) & (lum_crest_15_np >= cfg.min_crest_lum_ratio * lum_bg_np) & (sat_np < cfg.max_saturation)
-    best_resp_np = np.where(keep_np, best_resp_np, np.float32(0.0))
-    return best_resp_np, best_ang_np
-
-
-def _skeletonize_mask(mask: np.ndarray) -> np.ndarray:
-    """Binary 1-pixel thinning (uses `skimage.morphology.skeletonize` when installed, else vectorized Zhang-Suen)."""
-    if importlib.util.find_spec("skimage") is not None:
-        sk_morph = importlib.import_module("skimage.morphology")
-        return np.asarray(sk_morph.skeletonize(mask), dtype=bool)
-
-    img = np.pad(mask.astype(np.uint8), 1, mode="constant")
-    changed = True
-    while changed:
-        changed = False
-        for step in (0, 1):
-            p2 = img[:-2, 1:-1]
-            p3 = img[:-2, 2:]
-            p4 = img[1:-1, 2:]
-            p5 = img[2:, 2:]
-            p6 = img[2:, 1:-1]
-            p7 = img[2:, :-2]
-            p8 = img[1:-1, :-2]
-            p9 = img[:-2, :-2]
-            center = img[1:-1, 1:-1]
-            b_sum = p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9
-            a_trans = (
-                ((p2 == 0) & (p3 == 1)).astype(np.uint8)
-                + ((p3 == 0) & (p4 == 1)).astype(np.uint8)
-                + ((p4 == 0) & (p5 == 1)).astype(np.uint8)
-                + ((p5 == 0) & (p6 == 1)).astype(np.uint8)
-                + ((p6 == 0) & (p7 == 1)).astype(np.uint8)
-                + ((p7 == 0) & (p8 == 1)).astype(np.uint8)
-                + ((p8 == 0) & (p9 == 1)).astype(np.uint8)
-                + ((p9 == 0) & (p2 == 1)).astype(np.uint8)
-            )
-            if step == 0:
-                cond = (center == 1) & (b_sum >= 2) & (b_sum <= 6) & (a_trans == 1) & ((p2 * p4 * p6) == 0) & ((p4 * p6 * p8) == 0)
-            else:
-                cond = (center == 1) & (b_sum >= 2) & (b_sum <= 6) & (a_trans == 1) & ((p2 * p4 * p8) == 0) & ((p2 * p6 * p8) == 0)
-            if np.any(cond):
-                center[cond] = 0
-                changed = True
-    return img[1:-1, 1:-1].astype(bool)
+    valid_t = torch.from_numpy(np.ascontiguousarray(valid_floor, dtype=bool)).to(dev)
+    keep = valid_t & (lum_bg[0, 0] >= 48.0) & (lum_15[0, 0] >= 0.78 * lum_bg[0, 0]) & (lum_crest_15[0, 0] >= 0.885 * lum_bg[0, 0]) & (sat[0, 0] < 0.25)
+    best_resp = torch.where(keep, best_resp, torch.zeros_like(best_resp))
+    resp_np = best_resp.cpu().numpy()
+    ang_np = best_ang.cpu().numpy()
+    del lum, sat, lum_bg, lum_15, lum_crest_15, best_resp, best_ang, valid_t, keep
+    if dev.type == "cuda":
+        torch.cuda.empty_cache()
+    return resp_np, ang_np
 
 
-def _connected_components_8(mask: np.ndarray) -> list[tuple[np.ndarray, np.ndarray]]:
-    """Return list of `(ys, xs)` arrays for each 8-connected True component."""
-    h, w = mask.shape
-    visited = np.zeros((h, w), dtype=bool)
-    ys_all, xs_all = np.nonzero(mask)
-    comps: list[tuple[np.ndarray, np.ndarray]] = []
-    for r0, c0 in zip(ys_all.tolist(), xs_all.tolist(), strict=True):
-        if visited[r0, c0]:
-            continue
-        q: collections.deque[tuple[int, int]] = collections.deque([(r0, c0)])
-        visited[r0, c0] = True
-        ry: list[int] = []
-        rx: list[int] = []
-        while q:
-            r, c = q.popleft()
-            ry.append(r)
-            rx.append(c)
-            for dr in (-1, 0, 1):
-                nr = r + dr
-                if nr < 0 or nr >= h:
-                    continue
-                for dc in (-1, 0, 1):
-                    nc = c + dc
-                    if 0 <= nc < w and not visited[nr, nc] and mask[nr, nc]:
-                        visited[nr, nc] = True
-                        q.append((nr, nc))
-        comps.append((np.asarray(ry, dtype=np.int32), np.asarray(rx, dtype=np.int32)))
-    return comps
-
-
-def _rdp_simplify(points: Sequence[tuple[float, float]], tol: float) -> list[tuple[float, float]]:
-    """Ramer-Douglas-Peucker polyline simplification in pure Python/NumPy."""
-    if len(points) <= 2:
-        return list(points)
-    p0 = points[0]
-    p1 = points[-1]
-    dx, dy = p1[0] - p0[0], p1[1] - p0[1]
-    seg_len = math.hypot(dx, dy)
-    max_d = -1.0
-    idx_max = 0
-    for i in range(1, len(points) - 1):
-        px, py = points[i]
-        if seg_len < 1e-9:
-            d = math.hypot(px - p0[0], py - p0[1])
-        else:
-            d = abs(dy * px - dx * py + p1[0] * p0[1] - p1[1] * p0[0]) / seg_len
-        if d > max_d:
-            max_d = d
-            idx_max = i
-    if max_d > tol:
-        left = _rdp_simplify(points[: idx_max + 1], tol)
-        right = _rdp_simplify(points[idx_max:], tol)
-        return left[:-1] + right
-    return [p0, p1]
-
-
-def _polyline_length(pts: Sequence[tuple[float, float]]) -> float:
-    return sum(math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]) for i in range(len(pts) - 1))
-
-
-def _point_to_segment_dist(pt: tuple[float, float], a: tuple[float, float], b: tuple[float, float]) -> float:
-    dx, dy = b[0] - a[0], b[1] - a[1]
-    l2 = dx * dx + dy * dy
-    if l2 <= 1e-12:
-        return math.hypot(pt[0] - a[0], pt[1] - a[1])
-    t = max(0.0, min(1.0, ((pt[0] - a[0]) * dx + (pt[1] - a[1]) * dy) / l2))
-    return math.hypot(pt[0] - (a[0] + t * dx), pt[1] - (a[1] + t * dy))
-
-
-def _polylines_distance(poly_a: Sequence[tuple[float, float]], poly_b: Sequence[tuple[float, float]]) -> float:
-    best = math.inf
-    for i in range(len(poly_a) - 1):
-        for j in range(len(poly_b) - 1):
-            if _segments_intersect(poly_a[i], poly_a[i + 1], poly_b[j], poly_b[j + 1]) is not None:
-                return 0.0
-            best = min(
-                best,
-                _point_to_segment_dist(poly_a[i], poly_b[j], poly_b[j + 1]),
-                _point_to_segment_dist(poly_a[i + 1], poly_b[j], poly_b[j + 1]),
-                _point_to_segment_dist(poly_b[j], poly_a[i], poly_a[i + 1]),
-                _point_to_segment_dist(poly_b[j + 1], poly_a[i], poly_a[i + 1]),
-            )
-    return best
-
-
-def _segments_intersect(a0: tuple[float, float], a1: tuple[float, float], b0: tuple[float, float], b1: tuple[float, float]) -> tuple[float, float] | None:
-    """Return intersection point `(x, y)` of closed 2D segments `a0->a1` and `b0->b1`, or None."""
-    r_x, r_y = a1[0] - a0[0], a1[1] - a0[1]
-    s_x, s_y = b1[0] - b0[0], b1[1] - b0[1]
-    denom = r_x * s_y - r_y * s_x
-    if abs(denom) < 1e-10:
-        return None
-    qp_x, qp_y = b0[0] - a0[0], b0[1] - a0[1]
-    t = (qp_x * s_y - qp_y * s_x) / denom
-    u = (qp_x * r_y - qp_y * r_x) / denom
-    if -1e-6 <= t <= 1.0 + 1e-6 and -1e-6 <= u <= 1.0 + 1e-6:
-        return (a0[0] + t * r_x, a0[1] + t * r_y)
-    return None
-
-
-def _crosses_walls(p0: tuple[float, float], p1: tuple[float, float], walls: Sequence[WallSegment2D]) -> bool:
-    return any(_segments_intersect(p0, p1, w0, w1) is not None for w0, w1 in walls)
-
-
-def _trace_skeleton_polylines(skel: np.ndarray, min_spur_px: int = 16, min_span_px: int = 24) -> list[list[tuple[int, int]]]:
+def _trace_skeleton_polylines(skel: np.ndarray, min_spur_px: int = 22, min_component_span_px: int = 32) -> list[list[tuple[int, int]]]:
+    """An 8-connected skeleton as pixel chains ``[(col, row), ...]``: short spurs pruned, near-straight chains joined at junctions."""
     ys, xs = np.nonzero(skel)
     if len(xs) == 0:
         return []
@@ -461,9 +204,8 @@ def _trace_skeleton_polylines(skel: np.ndarray, min_spur_px: int = 16, min_span_
     adj: dict[tuple[int, int], list[tuple[int, int]]] = {(x, y): [(x + dx, y + dy) for dx, dy in nbr_offsets if (x + dx, y + dy) in pts] for x, y in pts}
 
     for _ in range(4):
-        endpoints = [p for p, nbrs in adj.items() if len(nbrs) == 1]
-        removed = False
-        for ep in endpoints:
+        removed_any = False
+        for ep in [p for p, nbrs in adj.items() if len(nbrs) == 1]:
             if ep not in adj or len(adj[ep]) != 1:
                 continue
             chain = [ep]
@@ -481,72 +223,73 @@ def _trace_skeleton_polylines(skel: np.ndarray, min_spur_px: int = 16, min_span_
                                 if nb in adj and p_rem in adj[nb]:
                                     adj[nb].remove(p_rem)
                             adj.pop(p_rem, None)
-                        removed = True
+                        removed_any = True
                     break
                 chain.append(nxt)
                 prev, curr = curr, nxt
-        if not removed:
+        if not removed_any:
             break
 
-    nodes = [p for p, nbrs in adj.items() if len(nbrs) != 2]
-    visited_edges: set[tuple[tuple[int, int], tuple[int, int]]] = set()
-    chains: list[list[tuple[int, int]]] = []
+    def edge_key(a: tuple[int, int], b: tuple[int, int]) -> tuple[tuple[int, int], tuple[int, int]]:
+        return (a, b) if a <= b else (b, a)
 
-    for u in nodes:
+    visited: set[tuple[tuple[int, int], tuple[int, int]]] = set()
+    chains: list[list[tuple[int, int]]] = []
+    for u in [p for p, nbrs in adj.items() if len(nbrs) != 2]:
         for v in adj.get(u, []):
-            ek = (u, v) if u <= v else (v, u)
-            if ek in visited_edges:
+            ek = edge_key(u, v)
+            if ek in visited:
                 continue
-            visited_edges.add(ek)
+            visited.add(ek)
             path = [u, v]
-            prev_n, curr_n = u, v
-            while len(adj.get(curr_n, [])) == 2:
-                n0, n1 = adj[curr_n]
-                nxt_n = n1 if n0 == prev_n else n0
-                ek2 = (curr_n, nxt_n) if curr_n <= nxt_n else (nxt_n, curr_n)
-                if ek2 in visited_edges:
+            prev_p, curr_p = u, v
+            while len(adj.get(curr_p, [])) == 2:
+                n0, n1 = adj[curr_p]
+                nxt = n1 if n0 == prev_p else n0
+                ek2 = edge_key(curr_p, nxt)
+                if ek2 in visited:
                     break
-                visited_edges.add(ek2)
-                path.append(nxt_n)
-                prev_n, curr_n = curr_n, nxt_n
+                visited.add(ek2)
+                path.append(nxt)
+                prev_p, curr_p = curr_p, nxt
             chains.append(path)
 
-    chains = [ch for ch in chains if len(ch) >= max(8, min_span_px // 2)]
+    chains = [ch for ch in chains if len(ch) >= 14]
     merged = True
     while merged:
         merged = False
-        ep_map: dict[tuple[int, int], list[tuple[int, int]]] = {}
+        endpoint_map: dict[tuple[int, int], list[tuple[int, int]]] = {}
         for idx, ch in enumerate(chains):
-            ep_map.setdefault(ch[0], []).append((idx, 0))
-            ep_map.setdefault(ch[-1], []).append((idx, -1))
-        for pt, refs in list(ep_map.items()):
+            endpoint_map.setdefault(ch[0], []).append((idx, 0))
+            endpoint_map.setdefault(ch[-1], []).append((idx, -1))
+        for pt, refs in list(endpoint_map.items()):
             if len(refs) < 2 or len(refs) > 4:
                 continue
-            best_pair: tuple[int, int, int, int] | None = None
+            best_pair = None
             best_cos = 0.84
             for i in range(len(refs)):
                 for j in range(i + 1, len(refs)):
-                    ia, ea = refs[i]
-                    ib, eb = refs[j]
-                    if ia == ib:
+                    idx_a, end_a = refs[i]
+                    idx_b, end_b = refs[j]
+                    if idx_a == idx_b:
                         continue
-                    ca, cb = chains[ia], chains[ib]
-                    pa = ca[min(8, len(ca) - 1)] if ea == 0 else ca[max(0, len(ca) - 9)]
-                    pb = cb[min(8, len(cb) - 1)] if eb == 0 else cb[max(0, len(cb) - 9)]
+                    ca, cb = chains[idx_a], chains[idx_b]
+                    pa = ca[min(8, len(ca) - 1)] if end_a == 0 else ca[max(0, len(ca) - 9)]
+                    pb = cb[min(8, len(cb) - 1)] if end_b == 0 else cb[max(0, len(cb) - 9)]
                     va = (pt[0] - pa[0], pt[1] - pa[1])
                     vb = (pb[0] - pt[0], pb[1] - pt[1])
                     na, nb = math.hypot(*va), math.hypot(*vb)
                     if na < 1e-3 or nb < 1e-3:
                         continue
-                    c_ang = (va[0] * vb[0] + va[1] * vb[1]) / (na * nb)
-                    if c_ang > best_cos:
-                        best_cos = c_ang
-                        best_pair = (ia, ea, ib, eb)
+                    cos_ang = (va[0] * vb[0] + va[1] * vb[1]) / (na * nb)
+                    if cos_ang > best_cos:
+                        best_cos = cos_ang
+                        best_pair = (idx_a, end_a, idx_b, end_b)
             if best_pair is not None:
-                ia, ea, ib, eb = best_pair
-                ca = list(reversed(chains[ia])) if ea == 0 else list(chains[ia])
-                cb = list(chains[ib]) if eb == 0 else list(reversed(chains[ib]))
-                for rm in sorted([ia, ib], reverse=True):
+                idx_a, end_a, idx_b, end_b = best_pair
+                ca = list(reversed(chains[idx_a])) if end_a == 0 else list(chains[idx_a])
+                cb = list(chains[idx_b]) if end_b == 0 else list(reversed(chains[idx_b]))
+                for rm in sorted([idx_a, idx_b], reverse=True):
                     chains.pop(rm)
                 chains.append(ca + cb[1:])
                 merged = True
@@ -557,53 +300,460 @@ def _trace_skeleton_polylines(skel: np.ndarray, min_spur_px: int = 16, min_span_
         xs_c = [p[0] for p in ch]
         ys_c = [p[1] for p in ch]
         span = math.hypot(max(xs_c) - min(xs_c), max(ys_c) - min(ys_c))
-        if len(ch) >= min_span_px or span >= min_span_px * 0.75:
+        if len(ch) >= min_component_span_px or span >= min_component_span_px * 0.75:
             kept.append(ch)
     return kept
 
 
-@attrs.define
-class _MutableSegment:
-    coords: list[tuple[float, float]]
-    rib: float
-    sem: float
+class _Ortho:
+    """The orthomosaic frame and its response maps: column 0 at ``x_min``, row 0 at ``y_max``."""
+
+    def __init__(self, resp: np.ndarray, ang: np.ndarray, valid: np.ndarray, x_min: float, y_max: float, res: float) -> None:
+        self.resp = resp
+        self.ang = ang
+        self.valid = valid
+        self.h, self.w = resp.shape
+        self.x_min = x_min
+        self.y_max = y_max
+        self.res = res
+        self.ang_cos = np.array([math.cos(k * math.pi / N_ANGLES) for k in range(N_ANGLES)], dtype=np.float32)
+        self.ang_sin = np.array([math.sin(k * math.pi / N_ANGLES) for k in range(N_ANGLES)], dtype=np.float32)
+
+    def px(self, wx: float, wy: float) -> tuple[int, int]:
+        return int(round((wx - self.x_min) / self.res)), int(round((self.y_max - wy) / self.res))
+
+    def inside(self, c: int, r: int) -> bool:
+        return 0 <= r < self.h and 0 <= c < self.w
+
+    def on_floor(self, wx: float, wy: float) -> bool:
+        c, r = self.px(wx, wy)
+        return self.inside(c, r) and bool(self.valid[r, c])
+
+    def alignment(self, ux_px: float, uy_px: float, k: int) -> float:
+        return abs(ux_px * float(self.ang_cos[k]) + uy_px * float(self.ang_sin[k]))
+
+    def segment_rib_alignment(self, pa: list[float], pb: list[float]) -> float:
+        """Response-weighted alignment of segment ``pa -> pb`` with the rib direction under it."""
+        dx_w, dy_w = pb[0] - pa[0], pb[1] - pa[1]
+        length = math.hypot(dx_w, dy_w)
+        if length < 1e-4:
+            return 0.0
+        ux_px, uy_px = dx_w / length, -dy_w / length
+        nx_px, ny_px = -uy_px, ux_px
+        n_samples = max(4, int(math.ceil(length / 0.06)))
+        w_sum = 0.0
+        align_sum = 0.0
+        for s_i in range(n_samples + 1):
+            t = s_i / float(n_samples)
+            c0, r0 = self.px(pa[0] + t * dx_w, pa[1] + t * dy_w)
+            best_r = -1.0
+            best_k = 0
+            for off in (-3, -1, 0, 1, 3):
+                cs = int(round(c0 + nx_px * off))
+                rs = int(round(r0 + ny_px * off))
+                if self.inside(cs, rs):
+                    rv = float(self.resp[rs, cs])
+                    if rv > best_r:
+                        best_r = rv
+                        best_k = int(self.ang[rs, cs])
+            if best_r > 0.02:
+                align_sum += best_r * self.alignment(ux_px, uy_px, best_k)
+                w_sum += best_r
+        return align_sum / w_sum if w_sum > 1e-6 else 0.0
+
+    def oriented_rib(self, wx: float, wy: float, ux_w: float, uy_w: float, min_r: float) -> tuple[bool, float, float]:
+        """Whether rib response of at least ``min_r`` running along ``(ux_w, uy_w)`` lies within 0.12 m across; the best response and its offset."""
+        ux_px, uy_px = ux_w, -uy_w
+        nx_w, ny_w = -uy_w, ux_w
+        best_r = -1.0
+        best_off = 0.0
+        hit = False
+        for off_m in (-0.12, -0.08, -0.04, 0.0, 0.04, 0.08, 0.12):
+            cx, cy = self.px(wx + nx_w * off_m, wy + ny_w * off_m)
+            if self.inside(cx, cy) and self.valid[cy, cx]:
+                rv = float(self.resp[cy, cx])
+                if rv >= min_r and self.alignment(ux_px, uy_px, int(self.ang[cy, cx])) >= 0.85:
+                    hit = True
+                    if rv > best_r:
+                        best_r = rv
+                        best_off = off_m
+        return hit, best_r, best_off
 
 
-def _end_leg_dir(coords: Sequence[tuple[float, float]], at_end: int) -> tuple[float, float]:
-    """Outward unit tangent of the terminal straight leg (without averaging across 90-degree bends)."""
+def _split_by_rib_orientation(chains: list[list[tuple[int, int]]], ortho: _Ortho, min_align_cos: float) -> list[_Coords]:
+    """World polylines of the chains, split where a segment of 0.42 m or more leaves the rib direction; corner bevels between two perpendicular legs become sharp corners."""
+    import shapely
+
+    res, x_min, y_max = ortho.res, ortho.x_min, ortho.y_max
+    valid_polylines: list[_Coords] = []
+    for ch in chains:
+        ln = shapely.LineString([(x_min + (c + 0.5) * res, y_max - (r + 0.5) * res) for c, r in ch]).simplify(0.08, preserve_topology=False)
+        if ln.is_empty or ln.length < 0.55:
+            continue
+        coords = [[float(x), float(y)] for x, y in ln.coords]
+        n_seg = len(coords) - 1
+        seg_ok: list[bool] = []
+        seg_len: list[float] = []
+        for m in range(n_seg):
+            length = math.hypot(coords[m + 1][0] - coords[m][0], coords[m + 1][1] - coords[m][1])
+            al_m = ortho.segment_rib_alignment(coords[m], coords[m + 1])
+            seg_len.append(length)
+            seg_ok.append(al_m >= min_align_cos if length >= 0.42 else al_m >= 0.65)
+        for m in range(1, n_seg - 1):
+            if seg_len[m] < 0.45 and seg_ok[m - 1] and seg_ok[m + 1]:
+                seg_ok[m] = True
+
+        cur: _Coords = []
+        for m in range(n_seg):
+            if seg_ok[m]:
+                cur = [coords[m], coords[m + 1]] if not cur else [*cur, coords[m + 1]]
+            else:
+                if len(cur) >= 2 and shapely.LineString(cur).length >= 0.58:
+                    valid_polylines.append(cur)
+                cur = []
+        if len(cur) >= 2 and shapely.LineString(cur).length >= 0.58:
+            valid_polylines.append(cur)
+
+    sharpened: list[_Coords] = []
+    for poly in valid_polylines:
+        pts = [list(p) for p in poly]
+        changed = True
+        while changed and len(pts) >= 4:
+            changed = False
+            for m in range(1, len(pts) - 2):
+                d_bevel = math.hypot(pts[m + 1][0] - pts[m][0], pts[m + 1][1] - pts[m][1])
+                d_prev = math.hypot(pts[m][0] - pts[m - 1][0], pts[m][1] - pts[m - 1][1])
+                d_next = math.hypot(pts[m + 2][0] - pts[m + 1][0], pts[m + 2][1] - pts[m + 1][1])
+                if d_bevel < 0.48 and d_prev >= 0.45 and d_next >= 0.45:
+                    u1 = ((pts[m][0] - pts[m - 1][0]) / d_prev, (pts[m][1] - pts[m - 1][1]) / d_prev)
+                    u2 = ((pts[m + 2][0] - pts[m + 1][0]) / d_next, (pts[m + 2][1] - pts[m + 1][1]) / d_next)
+                    det = u1[0] * (-u2[1]) - u1[1] * (-u2[0])
+                    if abs(u1[0] * u2[0] + u1[1] * u2[1]) <= 0.35 and abs(det) > 0.5:
+                        rhs_x = pts[m + 2][0] - pts[m - 1][0]
+                        rhs_y = pts[m + 2][1] - pts[m - 1][1]
+                        t_int = (rhs_x * (-u2[1]) - rhs_y * (-u2[0])) / det
+                        cx_int = pts[m - 1][0] + t_int * u1[0]
+                        cy_int = pts[m - 1][1] + t_int * u1[1]
+                        if math.hypot(cx_int - pts[m][0], cy_int - pts[m][1]) < 0.65:
+                            pts = [*pts[:m], [cx_int, cy_int], *pts[m + 2 :]]
+                            changed = True
+                            break
+        sharpened.append(pts)
+    return sharpened
+
+
+def _score_polylines(rgb: np.ndarray, polylines: list[_Coords], ortho: _Ortho, scorer: SemanticPatchScorer | None) -> list[dict[str, Any]]:
+    """Rib response along each polyline (0.25 m trimmed off both ends) and the scorer's probability on up to five 1.12 m crops."""
+    import shapely
+
+    half_crop = 28
+    out: list[dict[str, Any]] = []
+    for coords in polylines:
+        line = shapely.LineString(coords)
+        rib: list[float] = []
+        for d_s in np.linspace(min(0.25, line.length * 0.2), max(0.0, line.length - 0.25), max(3, int(line.length / 0.10))):
+            pt = line.interpolate(float(d_s))
+            cx, cy = ortho.px(pt.x, pt.y)
+            if ortho.inside(cx, cy):
+                rib.append(float(ortho.resp[cy, cx]))
+        prob = 1.0
+        if scorer is not None:
+            crops: list[np.ndarray] = []
+            n_samp = min(5, max(1, int(line.length // 1.5) + 1))
+            for d_c in np.linspace(min(0.35, line.length * 0.25), max(0.0, line.length - 0.35), n_samp):
+                pt = line.interpolate(float(d_c))
+                cx, cy = ortho.px(pt.x, pt.y)
+                x0, x1 = max(0, cx - half_crop), min(ortho.w, cx + half_crop)
+                y0, y1 = max(0, cy - half_crop), min(ortho.h, cy + half_crop)
+                if x1 - x0 >= 32 and y1 - y0 >= 32:
+                    crops.append(rgb[y0:y1, x0:x1])
+            prob = float(scorer(crops)) if crops else 0.5
+        out.append({"coords": coords, "mean_rib": float(np.mean(rib)) if rib else 0.0, "max_rib": float(np.max(rib)) if rib else 0.0, "prob": prob})
+    return out
+
+
+def _end_leg_dir(coords: _Coords, at_end: int) -> tuple[float, float]:
+    """Outward unit tangent of the straight end leg (up to 2.2 m, never across a corner)."""
     if at_end == 0:
-        p_tip = coords[0]
-        p_ref = coords[1]
-        dx0, dy0 = p_tip[0] - p_ref[0], p_tip[1] - p_ref[1]
-        n0 = math.hypot(dx0, dy0)
-        u0 = (dx0 / n0, dy0 / n0) if n0 > 1e-6 else (1.0, 0.0)
-        for k_pt in range(2, len(coords)):
-            dxk, dyk = coords[k_pt - 1][0] - coords[k_pt][0], coords[k_pt - 1][1] - coords[k_pt][1]
-            nk = math.hypot(dxk, dyk)
-            if nk > 1e-4 and (u0[0] * (dxk / nk) + u0[1] * (dyk / nk)) >= 0.94:
-                p_ref = coords[k_pt]
-                if math.hypot(p_tip[0] - p_ref[0], p_tip[1] - p_ref[1]) >= 2.0:
-                    break
-            else:
-                break
+        p_tip, p_ref = coords[0], coords[1]
+        steps = [(coords[k - 1], coords[k]) for k in range(2, len(coords))]
     else:
-        p_tip = coords[-1]
-        p_ref = coords[-2]
-        dx0, dy0 = p_tip[0] - p_ref[0], p_tip[1] - p_ref[1]
-        n0 = math.hypot(dx0, dy0)
-        u0 = (dx0 / n0, dy0 / n0) if n0 > 1e-6 else (1.0, 0.0)
-        for k_pt in range(len(coords) - 3, -1, -1):
-            dxk, dyk = coords[k_pt + 1][0] - coords[k_pt][0], coords[k_pt + 1][1] - coords[k_pt][1]
-            nk = math.hypot(dxk, dyk)
-            if nk > 1e-4 and (u0[0] * (dxk / nk) + u0[1] * (dyk / nk)) >= 0.94:
-                p_ref = coords[k_pt]
-                if math.hypot(p_tip[0] - p_ref[0], p_tip[1] - p_ref[1]) >= 2.0:
-                    break
-            else:
+        p_tip, p_ref = coords[-1], coords[-2]
+        steps = [(coords[k + 1], coords[k]) for k in range(len(coords) - 3, -1, -1)]
+    dx0, dy0 = p_tip[0] - p_ref[0], p_tip[1] - p_ref[1]
+    n0 = math.hypot(dx0, dy0)
+    u0 = (dx0 / n0, dy0 / n0) if n0 > 1e-6 else (1.0, 0.0)
+    for outer, inner in steps:
+        dxk, dyk = outer[0] - inner[0], outer[1] - inner[1]
+        nk = math.hypot(dxk, dyk)
+        if nk > 1e-4 and (u0[0] * (dxk / nk) + u0[1] * (dyk / nk)) >= 0.94:
+            p_ref = inner
+            if math.hypot(p_tip[0] - p_ref[0], p_tip[1] - p_ref[1]) >= 2.2:
                 break
+        else:
+            break
     dx, dy = p_tip[0] - p_ref[0], p_tip[1] - p_ref[1]
     n = math.hypot(dx, dy)
     return (dx / n, dy / n) if n > 1e-6 else (1.0, 0.0)
+
+
+def _simplified(coords: _Coords, tol: float = 0.06) -> _Coords:
+    import shapely
+
+    return [[float(x), float(y)] for x, y in shapely.LineString(coords).simplify(tol, preserve_topology=False).coords]
+
+
+class _Linker:
+    """Joins, extends, and prunes the verified strip pieces."""
+
+    def __init__(self, ortho: _Ortho, walls: BaseGeometry, lo_thr: float, cfg: TactileConfig) -> None:
+        self.ortho = ortho
+        self.walls = walls
+        self.lo_thr = lo_thr
+        self.cfg = cfg
+
+    def _crosses_wall(self, a: Sequence[float], b: Sequence[float]) -> bool:
+        import shapely
+
+        return not self.walls.is_empty and bool(self.walls.intersects(shapely.LineString([a, b])))
+
+    def verify_bridge(self, pa: list[float], pb: list[float], len_a: float, len_b: float) -> tuple[bool, _Coords]:
+        """Whether the gap ``pa -> pb`` is floor carrying ribs along it, with waypoints on the strongest ribs."""
+        dist = math.hypot(pb[0] - pa[0], pb[1] - pa[1])
+        if dist < 0.12:
+            return True, []
+        if self._crosses_wall(pa, pb):
+            return False, []
+        n_steps = max(4, int(math.ceil(dist / 0.14)))
+        ux_w = (pb[0] - pa[0]) / dist
+        uy_w = (pb[1] - pa[1]) / dist
+        nx_w, ny_w = -uy_w, ux_w
+        valid_hits = 0
+        rib_hits = 0
+        waypoints: _Coords = []
+        for s_i in range(1, n_steps):
+            t = s_i / float(n_steps)
+            wx = pa[0] + t * (pb[0] - pa[0])
+            wy = pa[1] + t * (pb[1] - pa[1])
+            c_px, r_px = self.ortho.px(wx, wy)
+            if not self.ortho.inside(c_px, r_px):
+                return False, []
+            if self.ortho.valid[r_px, c_px]:
+                valid_hits += 1
+            hit, best_r, best_off = self.ortho.oriented_rib(wx, wy, ux_w, uy_w, self.lo_thr * 0.50)
+            if hit:
+                rib_hits += 1
+                if s_i % 10 == 0 and best_r >= self.lo_thr * 0.85:
+                    waypoints.append([wx + nx_w * best_off, wy + ny_w * best_off])
+        total_inner = float(max(1, n_steps - 1))
+        if valid_hits / total_inner < 0.90:
+            return False, []
+        # A short crossing (a dark band, a blister tile) between two established spines needs no ribs of its own
+        if dist <= 2.20 and min(len_a, len_b) >= 1.25:
+            return True, waypoints
+        if rib_hits / total_inner < 0.38:
+            return False, []
+        return True, waypoints
+
+    def bridge_collinear(self, segs: list[dict[str, Any]]) -> None:
+        """Repeatedly join the closest pair of collinear ends (gap below 18 m) whose gap the ribs confirm."""
+        import shapely
+
+        while True:
+            best: tuple[int, int, int, int, _Coords] | None = None
+            best_gap = 18.0
+            for i in range(len(segs)):
+                ca = segs[i]["coords"]
+                la = shapely.LineString(ca).length
+                for j in range(i + 1, len(segs)):
+                    cb = segs[j]["coords"]
+                    lb = shapely.LineString(cb).length
+                    for end_a in (0, -1):
+                        pa = ca[end_a]
+                        ua = _end_leg_dir(ca, end_a)
+                        for end_b in (0, -1):
+                            pb = cb[end_b]
+                            ub_out = _end_leg_dir(cb, end_b)
+                            ub = (-ub_out[0], -ub_out[1])
+                            gap_vec = (pb[0] - pa[0], pb[1] - pa[1])
+                            gap_d = math.hypot(*gap_vec)
+                            if gap_d >= best_gap:
+                                continue
+                            min_cos = 0.962 if gap_d <= 2.50 else 0.985
+                            if ua[0] * ub[0] + ua[1] * ub[1] < min_cos:
+                                continue
+                            wps: _Coords = []
+                            if gap_d > 0.14:
+                                ug = (gap_vec[0] / gap_d, gap_vec[1] / gap_d)
+                                if ua[0] * ug[0] + ua[1] * ug[1] < min_cos or ub[0] * ug[0] + ub[1] * ug[1] < min_cos:
+                                    continue
+                                lat_a = abs(-ua[1] * gap_vec[0] + ua[0] * gap_vec[1])
+                                lat_b = abs(-ub[1] * gap_vec[0] + ub[0] * gap_vec[1])
+                                if max(lat_a, lat_b) > min(0.28, 0.14 + 0.010 * gap_d):
+                                    continue
+                                ok, wps = self.verify_bridge(pa, pb, la, lb)
+                                if not ok:
+                                    continue
+                            best_gap = gap_d
+                            best = (i, j, end_a, end_b, wps)
+            if best is None:
+                return
+            i, j, end_a, end_b, wps = best
+            ca, cb = segs[i]["coords"], segs[j]["coords"]
+            seq_a = list(reversed(ca)) if end_a == 0 else list(ca)
+            seq_b = list(cb) if end_b == 0 else list(reversed(cb))
+            la = shapely.LineString(ca).length
+            lb = shapely.LineString(cb).length
+            w_tot = max(1e-6, la + lb)
+            new_seg = {"coords": _simplified([*seq_a, *wps, *seq_b]), "rib": (la * segs[i]["rib"] + lb * segs[j]["rib"]) / w_tot, "prob": (la * segs[i]["prob"] + lb * segs[j]["prob"]) / w_tot}
+            segs.pop(j)
+            segs.pop(i)
+            segs.append(new_seg)
+
+    def extend_ends(self, segs: list[dict[str, Any]]) -> None:
+        """Follow weak ribs running along the end leg of every strip of 1.8 m or more, up to 8 m."""
+        import shapely
+
+        for seg in segs:
+            # Both ends grow the same list; the stored strip is that list simplified, as in the tuned run
+            coords = seg["coords"]
+            if shapely.LineString(coords).length < 1.8:
+                continue
+            for end_idx in (0, -1):
+                u_out = _end_leg_dir(coords, end_idx)
+                nx_w, ny_w = -u_out[1], u_out[0]
+                p_start = coords[end_idx]
+                last_good: list[float] | None = None
+                window: list[int] = []
+                step_m = 0.16
+                for k_step in range(1, int(8.0 / step_m) + 1):
+                    d_m = k_step * step_m
+                    wx = p_start[0] + u_out[0] * d_m
+                    wy = p_start[1] + u_out[1] * d_m
+                    if self._crosses_wall(p_start, [wx, wy]) or not self.ortho.on_floor(wx, wy):
+                        break
+                    hit, _, best_off = self.ortho.oriented_rib(wx, wy, u_out[0], u_out[1], self.lo_thr * 0.55)
+                    window.append(1 if hit else 0)
+                    if len(window) >= 6 and (sum(window[-6:]) / 6.0) < 0.50:
+                        break
+                    if hit:
+                        last_good = [wx + nx_w * best_off, wy + ny_w * best_off]
+                if last_good is not None and math.hypot(last_good[0] - p_start[0], last_good[1] - p_start[1]) >= 0.35:
+                    if end_idx == 0:
+                        coords.insert(0, last_good)
+                    else:
+                        coords.append(last_good)
+                    seg["coords"] = _simplified(coords)
+
+    def drop_floating(self, segs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Pieces shorter than a spine survive only when their two ends lie within 1.2 m of two different spines."""
+        import shapely
+
+        spine = self.cfg.min_spine_length_m
+        geoms = [shapely.LineString(s["coords"]) for s in segs]
+        kept: list[dict[str, Any]] = []
+        for idx, seg in enumerate(segs):
+            if geoms[idx].length >= spine:
+                kept.append(seg)
+                continue
+            p0 = shapely.Point(seg["coords"][0])
+            p1 = shapely.Point(seg["coords"][-1])
+            near_0 = {k for k in range(len(segs)) if k != idx and geoms[k].length >= spine and geoms[k].distance(p0) <= 1.20}
+            near_1 = {k for k in range(len(segs)) if k != idx and geoms[k].length >= spine and geoms[k].distance(p1) <= 1.20}
+            if near_0 and near_1 and len(near_0 | near_1) >= 2:
+                kept.append(seg)
+        return kept
+
+    def close_junctions(self, segs: list[dict[str, Any]]) -> None:
+        """Extend each end up to 4.6 m onto the first strip it meets at a right angle (an L or T junction)."""
+        import shapely
+
+        for i, seg in enumerate(segs):
+            coords = seg["coords"]
+            for end_idx in (0, -1):
+                p_tip = coords[end_idx]
+                u_out = _end_leg_dir(coords, end_idx)
+                ray = shapely.LineString([p_tip, [p_tip[0] + u_out[0] * 4.6, p_tip[1] + u_out[1] * 4.6]])
+                best_hit: list[float] | None = None
+                best_d = 4.6
+                for j in range(len(segs)):
+                    if i == j:
+                        continue
+                    oc = segs[j]["coords"]
+                    u_o0 = _end_leg_dir(oc, 0)
+                    u_o1 = _end_leg_dir(oc, -1)
+                    ext = shapely.LineString([[oc[0][0] + u_o0[0] * 1.6, oc[0][1] + u_o0[1] * 1.6], *oc, [oc[-1][0] + u_o1[0] * 1.6, oc[-1][1] + u_o1[1] * 1.6]])
+                    inter = ray.intersection(ext)
+                    if inter.is_empty:
+                        continue
+                    hit = inter if isinstance(inter, shapely.Point) else next(iter(getattr(inter, "geoms", [])), None)
+                    if not isinstance(hit, shapely.Point):
+                        continue
+                    d_hit = math.hypot(hit.x - p_tip[0], hit.y - p_tip[1])
+                    if not 0.04 < d_hit < best_d:
+                        continue
+                    best_dot = 1.0
+                    ext_pts = list(ext.coords)
+                    for m in range(len(ext_pts) - 1):
+                        sub = shapely.LineString([ext_pts[m], ext_pts[m + 1]])
+                        if sub.distance(hit) < 0.08 and sub.length > 1e-4:
+                            ux_o = (ext_pts[m + 1][0] - ext_pts[m][0]) / sub.length
+                            uy_o = (ext_pts[m + 1][1] - ext_pts[m][1]) / sub.length
+                            best_dot = min(best_dot, abs(u_out[0] * ux_o + u_out[1] * uy_o))
+                    if best_dot <= 0.35 and not self._crosses_wall(p_tip, [hit.x, hit.y]) and self.ortho.on_floor(hit.x, hit.y):
+                        best_d = d_hit
+                        best_hit = [float(hit.x), float(hit.y)]
+                if best_hit is not None:
+                    if end_idx == 0:
+                        coords.insert(0, best_hit)
+                    else:
+                        coords.append(best_hit)
+
+    def dedup(self, segs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Longest first, drop a strip lying mostly (80 %) within 0.22 m of a kept one, and strips under 0.85 m."""
+        import shapely
+
+        segs = sorted(segs, key=lambda s: shapely.LineString(s["coords"]).length, reverse=True)
+        kept: list[dict[str, Any]] = []
+        buffers: list[BaseGeometry] = []
+        for seg in segs:
+            ln = shapely.LineString(seg["coords"]).simplify(0.06, preserve_topology=False)
+            if ln.is_empty or ln.length < 0.85:
+                continue
+            if any(buf.covers(ln) or ln.intersection(buf).length > 0.80 * ln.length for buf in buffers):
+                continue
+            seg["coords"] = [[float(x), float(y)] for x, y in ln.coords]
+            kept.append(seg)
+            buffers.append(ln.buffer(0.22))
+        return kept
+
+    def backbone(self, segs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Keep groups of strips (within 0.70 m of each other) long or wide enough to guide."""
+        import shapely
+
+        n = len(segs)
+        geoms = [shapely.LineString(s["coords"]) for s in segs]
+        comp = [-1] * n
+        kept: list[dict[str, Any]] = []
+        cid = 0
+        for i in range(n):
+            if comp[i] != -1:
+                continue
+            queue = [i]
+            comp[i] = cid
+            members = [i]
+            while queue:
+                u = queue.pop()
+                for v in range(n):
+                    if comp[v] == -1 and geoms[u].distance(geoms[v]) <= 0.70:
+                        comp[v] = cid
+                        queue.append(v)
+                        members.append(v)
+            cid += 1
+            bx0, by0, bx1, by1 = shapely.union_all([geoms[m] for m in members]).bounds
+            if sum(geoms[m].length for m in members) >= self.cfg.min_backbone_length_m or math.hypot(bx1 - bx0, by1 - by0) >= self.cfg.min_backbone_span_m:
+                kept.extend(segs[m] for m in members)
+        return kept
 
 
 def extract_tactile_polylines(
@@ -616,331 +766,84 @@ def extract_tactile_polylines(
     wall_segments: Sequence[WallSegment2D] = (),
     semantic_scorer: SemanticPatchScorer | None = None,
     device: str | None = None,
+    log: Callable[[str], None] | None = None,
 ) -> list[TactilePolyline]:
-    """Extract continuous 0.30 m floor tactile guidance polylines with 4-rib Gabor quadrature and orientation-consistent graph linking."""
+    """Tactile guidance strips on ``rgb_ortho`` (2 cm/px, column 0 at ``x_min``, row 0 at ``y_max``), searched only on ``valid_floor``, never crossing a wall.
+
+    Without ``semantic_scorer`` every piece the rib response finds counts as tactile paving.
+    """
+    _require_deps()
+    import cv2
+    import shapely
+    from skimage.morphology import remove_small_objects, skeletonize
+
     cfg = config or TactileConfig()
-    rgb = np.asarray(rgb_ortho, dtype=np.uint8)
+    if not math.isclose(cfg.pixel_m, PIXEL_M):
+        raise ValueError(f"the rib filters are tuned for {PIXEL_M} m pixels, the orthomosaic has {cfg.pixel_m} m: render it at {PIXEL_M} m")
+    rgb = np.ascontiguousarray(rgb_ortho, dtype=np.uint8)
     valid = np.asarray(valid_floor, dtype=bool)
     h, w, _ = rgb.shape
     res = cfg.pixel_m
     top_y = float(h * res) if y_max is None else float(y_max)
 
-    resp_map, ang_map = compute_tactile_rib_response(rgb, valid, cfg, device=device)
-    nz_vals = resp_map[resp_map > 0]
-    if len(nz_vals) == 0:
+    resp, ang = compute_tactile_rib_response(rgb, valid, device=device)
+    nz = resp[resp > 0]
+    if len(nz) == 0:
         return []
+    # Probed on the tuned scan: grout seams peak at 0.33 and empty dark-band gaps at 0.39, true strips at 0.60-5.25
+    hi_thr = max(0.45, min(0.62, float(np.percentile(nz, 99)) * 0.85))
+    lo_thr = max(0.22, hi_thr * 0.45)
+    if log is not None:
+        log(f"  rib response thresholds hi={hi_thr:.3f} lo={lo_thr:.3f}")
 
-    p99 = float(np.percentile(nz_vals, 99))
-    hi_thr = max(0.42, min(0.62, p99 * 0.85))
-    lo_thr = max(0.20, hi_thr * 0.45)
-    strong = resp_map >= hi_thr
-    weak = resp_map >= lo_thr
-
-    seed_mask = _binary_close_2d(strong, 4)
-    cand_mask = _binary_close_2d(weak, 9) & valid
-
-    min_seed_px = max(12, int(round((cfg.min_seed_span_m / res) * 0.7)))
-    clean_mask = np.zeros((h, w), dtype=bool)
-    for ry, rx in _connected_components_8(cand_mask):
-        if len(rx) < min_seed_px:
+    seed = cv2.morphologyEx((resp >= hi_thr).astype(np.uint8) * 255, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))) > 0
+    cand = cv2.morphologyEx((resp >= lo_thr).astype(np.uint8) * 255, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19))) > 0
+    cand &= valid
+    num_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(cand.astype(np.uint8), connectivity=8)
+    clean = np.zeros((h, w), dtype=bool)
+    for lbl in range(1, num_lbl):
+        span_m = math.hypot(int(stats[lbl, cv2.CC_STAT_WIDTH]), int(stats[lbl, cv2.CC_STAT_HEIGHT])) * res
+        if span_m < 0.60 or int(stats[lbl, cv2.CC_STAT_AREA]) < 45:
             continue
-        span_m = math.hypot(int(rx.max() - rx.min()), int(ry.max() - ry.min())) * res
-        if span_m < cfg.min_seed_span_m:
+        comp = labels == lbl
+        if np.any(seed & comp):
+            clean |= comp
+    clean = remove_small_objects(clean, max_size=44)
+    chains = _trace_skeleton_polylines(skeletonize(clean), min_spur_px=20, min_component_span_px=30)
+
+    ortho = _Ortho(resp, ang, valid, x_min, top_y, res)
+    oriented = _split_by_rib_orientation(chains, ortho, cfg.min_rib_alignment_cos)
+    if log is not None:
+        log(f"  {len(chains)} skeleton chains, {len(oriented)} along the ribs")
+    scored = _score_polylines(rgb, oriented, ortho, semantic_scorer)
+
+    segs: list[dict[str, Any]] = []
+    for item in scored:
+        if item["mean_rib"] < cfg.min_mean_rib_score:
             continue
-        if not np.any(seed_mask[ry, rx]):
+        strong = item["mean_rib"] >= hi_thr * 1.10 or item["max_rib"] >= hi_thr * 1.85
+        if not strong and item["prob"] < cfg.min_semantic_prob:
             continue
-        clean_mask[ry, rx] = True
-
-    skel = _skeletonize_mask(clean_mask)
-    raw_chains = _trace_skeleton_polylines(
-        skel,
-        min_spur_px=max(10, int(round(0.38 / res))),
-        min_span_px=max(16, int(round(cfg.min_seed_span_m / res))),
-    )
-
-    ang_cos = np.array([math.cos(k * math.pi / cfg.n_angles) for k in range(cfg.n_angles)], dtype=np.float32)
-    ang_sin = np.array([math.sin(k * math.pi / cfg.n_angles) for k in range(cfg.n_angles)], dtype=np.float32)
-
-    def _world_to_px(wx: float, wy: float) -> tuple[int, int]:
-        return int(round((wx - x_min) / res)), int(round((top_y - wy) / res))
-
-    def _segment_alignment_and_score(pa: tuple[float, float], pb: tuple[float, float]) -> tuple[float, float]:
-        dx_w, dy_w = pb[0] - pa[0], pb[1] - pa[1]
-        length = math.hypot(dx_w, dy_w)
-        if length < 1e-4:
-            return 0.0, 0.0
-        ux_px, uy_px = dx_w / length, -dy_w / length
-        nx_px, ny_px = -uy_px, ux_px
-        n_samp = max(4, int(math.ceil(length / 0.06)))
-        w_sum = 0.0
-        al_sum = 0.0
-        r_list: list[float] = []
-        for s_i in range(n_samp + 1):
-            t = s_i / float(n_samp)
-            c0, r0 = _world_to_px(pa[0] + t * dx_w, pa[1] + t * dy_w)
-            best_r = -1.0
-            best_k = 0
-            for off in (-3, -1, 0, 1, 3):
-                cs = int(round(c0 + nx_px * off))
-                rs = int(round(r0 + ny_px * off))
-                if 0 <= rs < h and 0 <= cs < w and float(resp_map[rs, cs]) > best_r:
-                    best_r = float(resp_map[rs, cs])
-                    best_k = int(ang_map[rs, cs])
-            if best_r > 0.02:
-                al = abs(ux_px * float(ang_cos[best_k]) + uy_px * float(ang_sin[best_k]))
-                al_sum += best_r * al
-                w_sum += best_r
-                r_list.append(best_r)
-        if w_sum <= 1e-6:
-            return 0.0, 0.0
-        return al_sum / w_sum, float(np.mean(r_list))
-
-    # Filter and split traced polylines by tangent-to-rib orientation consistency + sharpen 90-degree corners
-    oriented_polys: list[list[tuple[float, float]]] = []
-    for ch in raw_chains:
-        pts_w = [(x_min + (col + 0.5) * res, top_y - (row + 0.5) * res) for col, row in ch]
-        simp = _rdp_simplify(pts_w, max(0.06, cfg.simplify_tol_m))
-        if _polyline_length(simp) < cfg.min_seed_span_m * 0.9:
+        line = shapely.LineString(item["coords"]).simplify(0.06, preserve_topology=False)
+        if line.is_empty or line.length < 0.58:
             continue
-        n_sub = len(simp) - 1
-        sub_ok: list[bool] = []
-        sub_len: list[float] = []
-        for m in range(n_sub):
-            lm = math.hypot(simp[m + 1][0] - simp[m][0], simp[m + 1][1] - simp[m][1])
-            al_m, _ = _segment_alignment_and_score(simp[m], simp[m + 1])
-            sub_len.append(lm)
-            sub_ok.append(al_m >= cfg.min_rib_alignment_cos if lm >= 0.42 else (al_m >= 0.65))
-        for m in range(1, n_sub - 1):
-            if sub_len[m] < 0.45 and sub_ok[m - 1] and sub_ok[m + 1]:
-                sub_ok[m] = True
+        coords = [[float(x), float(y)] for x, y in line.coords]
+        if len(coords) >= 2:
+            segs.append({"coords": coords, "rib": item["mean_rib"], "prob": item["prob"]})
 
-        cur: list[tuple[float, float]] = []
-        for m in range(n_sub):
-            if sub_ok[m]:
-                cur = [simp[m], simp[m + 1]] if not cur else [*cur, simp[m + 1]]
-            else:
-                if len(cur) >= 2 and _polyline_length(cur) >= cfg.min_seed_span_m * 0.9:
-                    oriented_polys.append(cur)
-                cur = []
-        if len(cur) >= 2 and _polyline_length(cur) >= cfg.min_seed_span_m * 0.9:
-            oriented_polys.append(cur)
+    wall_lines = [shapely.LineString([a, b]) for a, b in wall_segments]
+    walls = shapely.union_all(wall_lines).buffer(cfg.wall_buffer_m) if wall_lines else shapely.GeometryCollection()
+    linker = _Linker(ortho, walls, lo_thr, cfg)
+    linker.bridge_collinear(segs)
+    linker.extend_ends(segs)
+    segs = linker.drop_floating(segs)
+    linker.close_junctions(segs)
+    segs = linker.backbone(linker.dedup(segs))
 
-    segments: list[_MutableSegment] = []
-    for poly in oriented_polys:
-        pts_s = list(poly)
-        changed_c = True
-        while changed_c and len(pts_s) >= 4:
-            changed_c = False
-            for m in range(1, len(pts_s) - 2):
-                d_bev = math.hypot(pts_s[m + 1][0] - pts_s[m][0], pts_s[m + 1][1] - pts_s[m][1])
-                d_prv = math.hypot(pts_s[m][0] - pts_s[m - 1][0], pts_s[m][1] - pts_s[m - 1][1])
-                d_nxt = math.hypot(pts_s[m + 2][0] - pts_s[m + 1][0], pts_s[m + 2][1] - pts_s[m + 1][1])
-                if d_bev < 0.48 and d_prv >= 0.45 and d_nxt >= 0.45:
-                    u1 = ((pts_s[m][0] - pts_s[m - 1][0]) / d_prv, (pts_s[m][1] - pts_s[m - 1][1]) / d_prv)
-                    u2 = ((pts_s[m + 2][0] - pts_s[m + 1][0]) / d_nxt, (pts_s[m + 2][1] - pts_s[m + 1][1]) / d_nxt)
-                    det = u1[0] * (-u2[1]) - u1[1] * (-u2[0])
-                    if abs(u1[0] * u2[0] + u1[1] * u2[1]) <= 0.35 and abs(det) > 0.5:
-                        rx_d = pts_s[m + 2][0] - pts_s[m - 1][0]
-                        ry_d = pts_s[m + 2][1] - pts_s[m - 1][1]
-                        t_i = (rx_d * (-u2[1]) - ry_d * (-u2[0])) / det
-                        c_pt = (pts_s[m - 1][0] + t_i * u1[0], pts_s[m - 1][1] + t_i * u1[1])
-                        if math.hypot(c_pt[0] - pts_s[m][0], c_pt[1] - pts_s[m][1]) < 0.65:
-                            pts_s = [*pts_s[:m], c_pt, *pts_s[m + 2 :]]
-                            changed_c = True
-                            break
-
-        rib_vals = [_segment_alignment_and_score(pts_s[m], pts_s[m + 1])[1] for m in range(len(pts_s) - 1)]
-        mean_rib = float(np.mean(rib_vals)) if rib_vals else 0.0
-        if mean_rib < lo_thr * 1.55:
-            continue
-        sem_p = float(semantic_scorer(rgb, pts_s)) if semantic_scorer is not None else 1.0
-        if mean_rib < hi_thr * 1.10 and sem_p < cfg.min_semantic_prob:
-            continue
-        segments.append(_MutableSegment(coords=pts_s, rib=mean_rib, sem=sem_p))
-
-    def _has_oriented_rib(wx: float, wy: float, ux_w: float, uy_w: float, min_r: float) -> bool:
-        ux_px, uy_px = ux_w, -uy_w
-        nx_w, ny_w = -uy_w, ux_w
-        for off_m in (-0.12, -0.06, 0.0, 0.06, 0.12):
-            cx, cy = _world_to_px(wx + nx_w * off_m, wy + ny_w * off_m)
-            if 0 <= cy < h and 0 <= cx < w and valid[cy, cx] and float(resp_map[cy, cx]) >= min_r:
-                k_a = int(ang_map[cy, cx])
-                if abs(ux_px * float(ang_cos[k_a]) + uy_px * float(ang_sin[k_a])) >= cfg.min_rib_alignment_cos:
-                    return True
-        return False
-
-    def _verify_bridge(pa: tuple[float, float], pb: tuple[float, float], la: float, lb: float) -> bool:
-        dist = math.hypot(pb[0] - pa[0], pb[1] - pa[1])
-        if dist < 0.12:
-            return True
-        if _crosses_walls(pa, pb, wall_segments):
-            return False
-        n_steps = max(4, int(math.ceil(dist / 0.14)))
-        ux_w, uy_w = (pb[0] - pa[0]) / dist, (pb[1] - pa[1]) / dist
-        valid_hits = 0
-        rib_hits = 0
-        for s_i in range(1, n_steps):
-            t = s_i / float(n_steps)
-            wx, wy = pa[0] + t * (pb[0] - pa[0]), pa[1] + t * (pb[1] - pa[1])
-            c_px, r_px = _world_to_px(wx, wy)
-            if not (0 <= r_px < h and 0 <= c_px < w):
-                return False
-            if valid[r_px, c_px]:
-                valid_hits += 1
-            if _has_oriented_rib(wx, wy, ux_w, uy_w, lo_thr * 0.50):
-                rib_hits += 1
-        denom = float(max(1, n_steps - 1))
-        if valid_hits / denom < 0.90:
-            return False
-        if dist <= 2.20 and min(la, lb) >= 1.25:
-            return True
-        return (rib_hits / denom) >= 0.38
-
-    # Collinear corridor linking with orientation-matched 4-rib Gabor verification
-    bridged = True
-    while bridged:
-        bridged = False
-        best_cand: tuple[int, int, int, int] | None = None
-        best_gap = cfg.max_bridge_gap_m
-        for i in range(len(segments)):
-            ca = segments[i].coords
-            la = _polyline_length(ca)
-            for j in range(i + 1, len(segments)):
-                cb = segments[j].coords
-                lb = _polyline_length(cb)
-                for ea in (0, -1):
-                    pa = ca[ea]
-                    ua = _end_leg_dir(ca, ea)
-                    for eb in (0, -1):
-                        pb = cb[eb]
-                        ub_out = _end_leg_dir(cb, eb)
-                        ub = (-ub_out[0], -ub_out[1])
-                        gv = (pb[0] - pa[0], pb[1] - pa[1])
-                        gd = math.hypot(*gv)
-                        min_cos = 0.962 if gd <= 2.50 else 0.985
-                        if gd >= best_gap or (ua[0] * ub[0] + ua[1] * ub[1]) < min_cos:
-                            continue
-                        if gd > 0.14:
-                            ug = (gv[0] / gd, gv[1] / gd)
-                            if (ua[0] * ug[0] + ua[1] * ug[1]) < min_cos or (ub[0] * ug[0] + ub[1] * ug[1]) < min_cos:
-                                continue
-                            lat = max(abs(-ua[1] * gv[0] + ua[0] * gv[1]), abs(-ub[1] * gv[0] + ub[0] * gv[1]))
-                            if lat > min(0.28, 0.14 + 0.010 * gd):
-                                continue
-                            if not _verify_bridge(pa, pb, la, lb):
-                                continue
-                        best_gap = gd
-                        best_cand = (i, j, ea, eb)
-        if best_cand is not None:
-            i, j, ea, eb = best_cand
-            ca = segments[i].coords
-            cb = segments[j].coords
-            seq_a = list(reversed(ca)) if ea == 0 else ca
-            seq_b = cb if eb == 0 else list(reversed(cb))
-            merged_c = _rdp_simplify(seq_a + seq_b, cfg.simplify_tol_m)
-            la, lb = _polyline_length(ca), _polyline_length(cb)
-            wt = max(1e-6, la + lb)
-            rib_m = (la * segments[i].rib + lb * segments[j].rib) / wt
-            sem_m = (la * segments[i].sem + lb * segments[j].sem) / wt
-            segments.pop(j)
-            segments.pop(i)
-            segments.append(_MutableSegment(coords=merged_c, rib=rib_m, sem=sem_m))
-            bridged = True
-
-    # Prune short dead-end fragments before L/T-junction corner snapping
-    seg_lens = [_polyline_length(s.coords) for s in segments]
-    kept_pre: list[_MutableSegment] = []
-    for idx_s, seg_s in enumerate(segments):
-        if seg_lens[idx_s] >= cfg.min_spine_length_m:
-            kept_pre.append(seg_s)
-            continue
-        p0_s = seg_s.coords[0]
-        p1_s = seg_s.coords[-1]
-        near_0 = {k for k in range(len(segments)) if k != idx_s and seg_lens[k] >= cfg.min_spine_length_m and _polylines_distance([p0_s, p0_s], segments[k].coords) <= 1.20}
-        near_1 = {k for k in range(len(segments)) if k != idx_s and seg_lens[k] >= cfg.min_spine_length_m and _polylines_distance([p1_s, p1_s], segments[k].coords) <= 1.20}
-        if near_0 and near_1 and len(near_0 | near_1) >= 2:
-            kept_pre.append(seg_s)
-    segments = kept_pre
-
-    # 90-deg L/T-junction corner closure
-    for i, seg in enumerate(segments):
-        coords = list(seg.coords)
-        for end_idx in (0, -1):
-            p_tip = coords[end_idx]
-            u_out = _end_leg_dir(coords, end_idx)
-            ray_end = (p_tip[0] + u_out[0] * cfg.junction_snap_m, p_tip[1] + u_out[1] * cfg.junction_snap_m)
-            best_hit: tuple[float, float] | None = None
-            best_d = cfg.junction_snap_m
-            for j, other in enumerate(segments):
-                if i == j:
-                    continue
-                oc = other.coords
-                uo0, uo1 = _end_leg_dir(oc, 0), _end_leg_dir(oc, -1)
-                ext_oc = [(oc[0][0] + uo0[0] * 1.6, oc[0][1] + uo0[1] * 1.6), *oc, (oc[-1][0] + uo1[0] * 1.6, oc[-1][1] + uo1[1] * 1.6)]
-                for k_s in range(len(ext_oc) - 1):
-                    sub_dx = ext_oc[k_s + 1][0] - ext_oc[k_s][0]
-                    sub_dy = ext_oc[k_s + 1][1] - ext_oc[k_s][1]
-                    sub_l = math.hypot(sub_dx, sub_dy)
-                    if sub_l <= 1e-4 or abs(u_out[0] * (sub_dx / sub_l) + u_out[1] * (sub_dy / sub_l)) > 0.35:
-                        continue
-                    hit = _segments_intersect(p_tip, ray_end, ext_oc[k_s], ext_oc[k_s + 1])
-                    if hit is None:
-                        continue
-                    dh = math.hypot(hit[0] - p_tip[0], hit[1] - p_tip[1])
-                    if 0.04 < dh < best_d and not _crosses_walls(p_tip, hit, wall_segments):
-                        c_px, r_px = _world_to_px(hit[0], hit[1])
-                        if 0 <= r_px < h and 0 <= c_px < w and valid[r_px, c_px]:
-                            best_d = dh
-                            best_hit = hit
-            if best_hit is not None:
-                if end_idx == 0:
-                    coords.insert(0, best_hit)
-                else:
-                    coords.append(best_hit)
-        seg.coords = _rdp_simplify(coords, cfg.simplify_tol_m)
-
-    # Connected 1D corridor guidance backbone pruning
-    n_seg = len(segments)
-    comp_id = [-1] * n_seg
-    backbone: list[_MutableSegment] = []
-    cid = 0
-    for i in range(n_seg):
-        if comp_id[i] != -1:
-            continue
-        queue = [i]
-        comp_id[i] = cid
-        members = [i]
-        while queue:
-            u_idx = queue.pop()
-            for v_idx in range(n_seg):
-                if comp_id[v_idx] == -1 and _polylines_distance(segments[u_idx].coords, segments[v_idx].coords) <= 0.70:
-                    comp_id[v_idx] = cid
-                    queue.append(v_idx)
-                    members.append(v_idx)
-        cid += 1
-        comp_len = sum(_polyline_length(segments[m].coords) for m in members)
-        all_x = [p[0] for m in members for p in segments[m].coords]
-        all_y = [p[1] for m in members for p in segments[m].coords]
-        comp_span = math.hypot(max(all_x) - min(all_x), max(all_y) - min(all_y)) if all_x else 0.0
-        if comp_len >= cfg.min_backbone_length_m or comp_span >= cfg.min_backbone_length_m * 0.9:
-            for m in members:
-                backbone.append(segments[m])
-
-    backbone.sort(key=lambda s: (min(p[1] for p in s.coords), min(p[0] for p in s.coords)))
-    out: list[TactilePolyline] = []
-    for idx, seg in enumerate(backbone, start=1):
-        pts_final = [(round(float(x), 3), round(float(y), 3)) for x, y in seg.coords]
-        if len(pts_final) < 2:
-            continue
-        out.append(
-            TactilePolyline(
-                name=f"tactile_guidance_{idx:03d}",
-                path=pts_final,
-                width=round(cfg.strip_width_m, 3),
-                kind="guidance",
-                length_m=round(_polyline_length(pts_final), 3),
-                mean_rib_score=round(seg.rib, 4),
-                semantic_prob=round(seg.sem, 4),
-            )
-        )
-    return out
+    rows = []
+    for seg in segs:
+        line = shapely.LineString(seg["coords"])
+        path = [(round(float(x), 3), round(float(y), 3)) for x, y in line.coords]
+        rows.append((path, round(float(line.length), 3), round(float(seg["rib"]), 4), round(float(seg["prob"]), 4)))
+    rows.sort(key=lambda r: (min(p[1] for p in r[0]), min(p[0] for p in r[0])))
+    return [TactilePolyline(name=f"tactile_guidance_{i:03d}", path=path, width=cfg.strip_width_m, length_m=length, mean_rib_score=rib, semantic_prob=prob) for i, (path, length, rib, prob) in enumerate(rows, start=1)]
