@@ -4,16 +4,21 @@ from __future__ import annotations
 
 import math
 import shutil
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
+import shapely
 import yaml
 from PIL import Image
 
-from arena_assets.impl import ANNOTATION_NAME
+from arena_assets.impl import ANNOTATION_NAME, collider
 from arena_assets.impl.collider_gen.gaussians import GaussianSet
+from arena_assets.impl.scan_floor.grow import grow_to_faces
+from arena_assets.impl.scan_floor.mesh import WorldMesh
+from arena_assets.impl.scan_floor.options import FloorOptions
 from arena_assets.impl.splat_segment.background import (
     BackgroundSubtractReport,
     CarvedBox3D,
@@ -35,12 +40,14 @@ from arena_assets.impl.splat_segment.lifting import (
     SegmentedObject3D,
     fuse_multiview_clusters,
 )
+from arena_assets.impl.splat_segment.scan import read_scan_level
 from arena_assets.impl.splat_segment.tactile import (
     TactileConfig,
     extract_tactile_polylines,
 )
 from arena_assets.impl.splat_segment.walls import (
     CarvedFootprint2D,
+    Point2D,
     WallChain2D,
     flatten_carved_wall_protrusions,
     grow_zones_over_flattened_walls,
@@ -60,6 +67,8 @@ class SplatSegmentConfig:
     orient_faces: bool = True
     subtract_background: bool = True
     flatten_walls: bool = True
+    grow_floor_under_objects: bool = True
+    """Grow the zones and boundary walls under the carved floor objects out to the scan collider's faces behind them."""
     dry_run: bool = False
 
 
@@ -82,6 +91,8 @@ class SplatSegmentSummary:
     flattened_bulges: int
     dropped_wall_loops: int
     zone_area_added_m2: float
+    floor_area_grown_m2: float
+    """Zone area added under carved floor objects out to the collider's faces."""
     tactile_polylines: int
     dry_run: bool
 
@@ -131,6 +142,52 @@ def render_world_maps(world_dir: Path) -> None:
         raise RuntimeError("rendering the maps of a changed world needs arena_simulation_setup from the Arena workspace") from e
     view = WorldView(world_dir)
     view.save(view.load(), map_only=True, validate=False)
+
+
+def _level_flight_corners(world_dir: Path, world_doc: Mapping[str, Any]) -> tuple[tuple[Point2D, ...], ...]:
+    """Corner rings of level 0's stairs and escalators as Arena loads them; none read when the level has none."""
+    level = world_doc["levels"][0]
+    if not any(level.get(key) for key in ("stairs", "escalators")):
+        return ()
+    return tuple(fl.corners for fl in read_scan_level(world_dir, world_doc, 0).flights if fl.kind in ("stairs", "escalator"))
+
+
+def grow_floor_under_carved_objects(
+    level: dict[str, Any],
+    footprints: Sequence[CarvedFootprint2D],
+    collider_mesh: WorldMesh,
+    *,
+    flights: Sequence[Sequence[Point2D]] = (),
+    reach_beyond_m: float = 0.35,
+    options: FloorOptions | None = None,
+) -> tuple[float, bool]:
+    """Grow ``level``'s zones and boundary walls (in place) under the carved floor objects ``footprints`` and on to the
+    collider's face behind them, with ``scan_floor.grow_to_faces``; nowhere further than ``reach_beyond_m`` from a
+    footprint. Returns the zone area added and whether any zone or wall changed.
+
+    The scan drew its boundary round each object standing at a wall, so the floor under it was in no zone; carving the
+    object out leaves that floor bare.
+    """
+    carved = shapely.union_all([shapely.Polygon(fp.corners()) for fp in footprints if fp.width > 0 and fp.depth > 0])
+    if carved.is_empty:
+        return 0.0, False
+    walls_doc = [w for w in level.get("walls") or [] if isinstance(w, dict)]
+    chains = [WallChain2D(path=tuple((float(p[0]), float(p[1])) for p in w.get("path") or []), closed=bool(w.get("closed", False)), kind=str(w.get("kind", "scan_boundary"))) for w in walls_doc]
+    zones_doc = [z for z in level.get("zones") or [] if isinstance(z, dict)]
+    rings = [[(float(p[0]), float(p[1])) for p in z.get("polygon") or []] for z in zones_doc]
+    growth = grow_to_faces(rings, chains, collider_mesh, flights=flights, carved=carved, only_within=carved.buffer(reach_beyond_m), options=options)
+    grown_zone = False
+    for zone, ring, added in zip(zones_doc, growth.zones, growth.zone_added_m2, strict=True):
+        if added > 0:
+            zone["polygon"] = [[round(x, 4), round(y, 4)] for x, y in ring]
+            grown_zone = True
+    dropped, new = growth.changed_walls(chains)
+    if dropped or new:
+        by_chain: dict[WallChain2D, dict[str, Any]] = {}
+        for chain, wall in zip(chains, walls_doc, strict=True):
+            by_chain.setdefault(chain, wall)
+        level["walls"] = [by_chain.get(w) or {"path": [[round(x, 4), round(y, 4)] for x, y in w.path], "closed": w.closed, "kind": w.kind} for w in growth.walls]
+    return float(sum(growth.zone_added_m2)), grown_zone or bool(dropped or new)
 
 
 def _build_map_free_probe(world_dir: Path) -> FloorFreeFn | None:
@@ -421,6 +478,16 @@ def run_splat_world_pipeline(
                     z["polygon"] = [[round(x, 4), round(y, 4)] for x, y in ring]
             walls_changed = bool(w_rep.changed)
 
+    floor_grown = 0.0
+    if cfg.grow_floor_under_objects and floor_footprints and scan_entry is not None and not cfg.dry_run:
+        scan_model = str(scan_entry.get("model", "")).split("/")[-1]
+        scan_collider_path = assets_obj_root / scan_model / f"{scan_model}{collider.SUFFIX}"
+        if scan_collider_path.is_file():
+            sx, sy, sz, syaw = _parse_pose_dict_or_seq(scan_entry.get("pose"))
+            world_mesh = WorldMesh.load(scan_collider_path, _pose_to_matrix4(sx, sy, sz, syaw))
+            floor_grown, grew = grow_floor_under_carved_objects(level0, floor_footprints, world_mesh, flights=_level_flight_corners(active_dir, world_doc))
+            walls_changed = walls_changed or grew
+
     tactile_count = 0
     if tactile_ortho_png is not None and tactile_ortho_png.is_file():
         Image.MAX_IMAGE_PIXELS = None
@@ -465,6 +532,7 @@ def run_splat_world_pipeline(
         flattened_bulges=flattened_bulges,
         dropped_wall_loops=dropped_loops,
         zone_area_added_m2=round(zone_area_added, 4),
+        floor_area_grown_m2=round(floor_grown, 4),
         tactile_polylines=tactile_count,
         dry_run=cfg.dry_run,
     )

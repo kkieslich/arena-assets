@@ -42,6 +42,13 @@ class CarvedFootprint2D:
         hx, hy = self.half_extents(margin)
         return 2.0 * math.hypot(hx, hy)
 
+    def corners(self, margin: float = 0.0) -> tuple[Point2D, ...]:
+        """The OBB's corners in the world frame, expanded by ``margin`` meters, counter-clockwise."""
+        hx, hy = self.half_extents(margin)
+        c, s = math.cos(self.yaw), math.sin(self.yaw)
+        local = ((-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy))
+        return tuple((self.cx + c * (lx + self.local_offset_x) - s * (ly + self.local_offset_y), self.cy + s * (lx + self.local_offset_x) + c * (ly + self.local_offset_y)) for lx, ly in local)
+
 
 @dataclass(frozen=True)
 class WallChain2D:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
 
 import numpy as np
@@ -811,3 +812,80 @@ def test_face_pos_y_orientation_and_splat_segment_cli(tmp_path: Path) -> None:
     rot_world = np.array([[c_new, -s_new, 0.0], [s_new, c_new, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
     world_verts_after = verts_after @ rot_world.T
     assert np.allclose(np.sort(verts_before, axis=0), np.sort(world_verts_after, axis=0), atol=1e-4)
+
+
+def test_carved_footprint_corners_follow_yaw_and_box_offset() -> None:
+    from arena_assets.impl.splat_segment.walls import CarvedFootprint2D
+
+    fp = CarvedFootprint2D(name="b", cx=1.0, cy=2.0, width=2.0, depth=1.0, yaw=0.5 * np.pi, local_offset_x=0.5)
+    corners = np.array(fp.corners())
+    # Turned a quarter: the 2 m side runs along y, the box offset moves the centre to (1, 2.5).
+    np.testing.assert_allclose(corners.mean(axis=0), (1.0, 2.5), atol=1e-9)
+    np.testing.assert_allclose(np.ptp(corners, axis=0), (1.0, 2.0), atol=1e-9)
+    assert np.ptp(np.array(fp.corners(margin=0.1)), axis=0) == pytest.approx((1.2, 2.2))
+
+
+def _write_obj(path: Path, parts: list[tuple[float, float, float, float, float, float]]) -> None:
+    lines: list[str] = []
+    base = 1
+    for x0, y0, z0, x1, y1, z1 in parts:
+        lines += [f"v {x} {y} {z}" for z in (z0, z1) for y in (y0, y1) for x in (x0, x1)]
+        quads = [(0, 2, 3, 1), (4, 5, 7, 6), (0, 1, 5, 4), (2, 6, 7, 3), (0, 4, 6, 2), (1, 3, 7, 5)]
+        lines += [f"f {base + a} {base + b} {base + c}" for q in quads for a, b, c in ((q[0], q[1], q[2]), (q[0], q[2], q[3]))]
+        base += 8
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def test_pipeline_grows_the_floor_under_a_carved_object_to_the_wall_behind(tmp_path: Path) -> None:
+    pytest.importorskip("shapely")
+    pytest.importorskip("scipy")
+    import shapely
+    import yaml
+
+    from arena_assets.impl.splat_segment.pipeline import SplatSegmentConfig, run_splat_world_pipeline
+
+    # An 8 x 6 m room; a bench over x 3-4.6, y 5.45-5.98 stands against the north wall (face at y = 6). The scan drew
+    # its boundary and zone in front of the bench, at y = 5.2, along the whole wall.
+    room = [[0.0, 0.0], [8.0, 0.0], [8.0, 5.2], [0.0, 5.2]]
+    world = {
+        "format": "arena-world/2",
+        "levels": [
+            {
+                "id": "0",
+                "zones": [{"name": "room", "polygon": room}],
+                "walls": [{"path": room, "closed": True, "kind": "scan_boundary"}],
+                "objects": [
+                    {"name": "scan", "model": "scan", "pose": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
+                    {"name": "bench_001", "model": "bench_001", "pose": [3.8, 5.715, 0.0, 0.0, 0.0, 0.0]},
+                ],
+            }
+        ],
+    }
+    src = tmp_path / "src"
+    objects = src / "assets" / "Common" / "Object"
+    (objects / "scan").mkdir(parents=True)
+    (objects / "bench_001").mkdir()
+    # The scan's collider with the bench already carved out of it: floor and walls only.
+    _write_obj(objects / "scan" / "scan.collider.obj", [(-0.5, -0.5, -0.1, 8.5, 6.5, 0.0), (-0.1, 0.0, 0.0, 0.0, 6.0, 2.0), (8.0, 0.0, 0.0, 8.1, 6.0, 2.0), (0.0, -0.1, 0.0, 8.0, 0.0, 2.0), (0.0, 6.0, 0.0, 8.0, 6.1, 2.0)])
+    (objects / "bench_001" / "annotation.yaml").write_text(yaml.safe_dump({"bounding_box": [[-0.8, 0.8], [-0.265, 0.265], [0.0, 0.45]], "tags": ["kind::bench", "mount::floor"]}), encoding="utf-8")
+    (src / "world.yaml").write_text(yaml.safe_dump(world, sort_keys=False), encoding="utf-8")
+
+    out = tmp_path / "out"
+    cfg = SplatSegmentConfig(scan_object_name="scan", skip_object_names=("scan",), orient_faces=False, subtract_background=False)
+    summary = run_splat_world_pipeline(src, out_world=out, config=cfg)
+    level = yaml.safe_load((out / "world.yaml").read_text(encoding="utf-8"))["levels"][0]
+    zone = shapely.Polygon(level["zones"][0]["polygon"])
+    boundary = shapely.Polygon(level["walls"][0]["path"])
+
+    assert summary.floor_area_grown_m2 > 1.6 * 0.7
+    for geom in (zone, boundary):
+        assert geom.contains(shapely.Point(3.8, 5.7))  # under the bench
+        assert geom.contains(shapely.Point(3.8, 5.93))  # behind it, out to the wall face
+        assert not geom.contains(shapely.Point(3.8, 6.02))
+        assert not geom.contains(shapely.Point(1.0, 5.3))  # away from the bench the scan's outline stays
+    assert shapely.difference(zone, shapely.box(0.0, 0.0, 8.0, 5.2)).difference(shapely.box(3.0, 5.2, 4.6, 6.0).buffer(0.4)).area < 1e-3
+
+    # Without the step the floor under the bench stays bare.
+    off = tmp_path / "off"
+    run_splat_world_pipeline(src, out_world=off, config=dataclasses.replace(cfg, grow_floor_under_objects=False))
+    assert yaml.safe_load((off / "world.yaml").read_text(encoding="utf-8"))["levels"][0]["zones"][0]["polygon"] == room
