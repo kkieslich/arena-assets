@@ -5,11 +5,10 @@ from __future__ import annotations
 import attrs
 import numpy as np
 from numpy.typing import NDArray
-from scipy import ndimage
 
 from arena_assets.impl.scan_floor.mesh import SurfaceSamples
 from arena_assets.impl.scan_floor.options import FloorOptions
-from arena_assets.impl.scan_floor.raster import Grid
+from arena_assets.impl.scan_floor.raster import Grid, distance, nearest
 
 
 @attrs.frozen
@@ -41,7 +40,7 @@ def measure(samples: SurfaceSamples, grid: Grid, floor: NDArray[np.bool_], ignor
     runs on at the height around it.
     """
     band_cells = options.cells(options.band)
-    region = ((ndimage.distance_transform_edt(~floor) <= band_cells) & (ndimage.distance_transform_edt(floor) <= band_cells)) | ignore
+    region = ((distance(~floor) <= band_cells) & (distance(floor) <= band_cells)) | ignore
     idx, inside = grid.index(samples.points[:, :2])
     keep = inside & region.ravel()[idx] & ~ignore.ravel()[idx]
     idx, z, up = idx[keep], samples.points[keep, 2].astype(np.float64), samples.up[keep]
@@ -62,7 +61,7 @@ def measure(samples: SurfaceSamples, grid: Grid, floor: NDArray[np.bool_], ignor
     low = (height >= -options.max_lip) & (height < options.face_low)
     face = (height >= options.face_low) & (height <= options.high)
     blocked = _cells(grid, idx[face])
-    fillet = ndimage.distance_transform_edt(~blocked) <= options.cells(options.fillet)
+    fillet = distance(~blocked) <= options.cells(options.fillet)
     return LevelSurface(
         grid=grid,
         floor_z=floor_z,
@@ -99,8 +98,7 @@ def _coarse_floor(grid: Grid, idx: NDArray[np.int64], z: NDArray[np.float64], fl
     if missing.all():
         coarse[:] = 0.0
     elif missing.any():
-        near_idx = ndimage.distance_transform_edt(missing, return_distances=False, return_indices=True)
-        coarse = coarse[tuple(near_idx)]
+        coarse = coarse[nearest(missing)]
     return np.repeat(np.repeat(coarse, block, axis=0), block, axis=1)[: grid.height, : grid.width]
 
 
@@ -109,8 +107,7 @@ def _fill_nearest(values: NDArray[np.float32], where: NDArray[np.bool_]) -> NDAr
     known = ~np.isnan(values)
     if not known.any():
         return values
-    near_idx = ndimage.distance_transform_edt(~known, return_distances=False, return_indices=True)
-    return np.where(where, values[tuple(near_idx)], np.nan).astype(np.float32)
+    return np.where(where, values[nearest(~known)], np.nan).astype(np.float32)
 
 
 def _lip(floor_z: NDArray[np.float32], max_lip: float) -> NDArray[np.bool_]:

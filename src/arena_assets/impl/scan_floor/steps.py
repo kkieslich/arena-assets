@@ -17,7 +17,7 @@ from shapely.geometry.base import BaseGeometry
 from arena_assets.impl.scan_floor.grow import BOUNDARY, _retrace, outline_floor
 from arena_assets.impl.scan_floor.mesh import WorldMesh, sample_surface
 from arena_assets.impl.scan_floor.options import FloorOptions
-from arena_assets.impl.scan_floor.raster import Grid
+from arena_assets.impl.scan_floor.raster import Grid, components
 from arena_assets.impl.scan_floor.surface import _coarse_floor
 from arena_assets.impl.splat_segment.walls import Point2D, WallChain2D
 
@@ -113,8 +113,8 @@ def find_flights(points: NDArray[np.floating], floor: BaseGeometry, collider: Wo
         change, steps = _change(height, measured, inside, axis, options)
         risers = _risers(change * clear, axis, options)
         line = np.ones((1, gap) if axis == 1 else (gap, 1), dtype=bool)
-        closed = ndimage.binary_erosion(ndimage.binary_dilation(risers, structure=line), structure=line, border_value=1) | risers
-        runs, _ = ndimage.label(closed, structure=np.ones((3, 3), dtype=bool))
+        closed = np.asarray(ndimage.binary_erosion(ndimage.binary_dilation(risers, structure=line), structure=line, border_value=1), dtype=bool) | risers
+        runs, _ = components(closed, np.ones((3, 3), dtype=bool))
         for label, sl in enumerate(ndimage.find_objects(runs), start=1):
             if sl is None:
                 continue
@@ -155,9 +155,9 @@ def _box_mean(height: NDArray[np.float32], measured: NDArray[np.bool_], inside: 
     than half on the floor or holds fewer than ``along`` measured cells."""
     size = (across, along) if axis == 1 else (along, across)
     weight = (measured & inside).astype(np.float32)
-    total = ndimage.uniform_filter(np.where(weight > 0, height, 0.0).astype(np.float32), size=size, mode="constant")
-    count = ndimage.uniform_filter(weight, size=size, mode="constant")
-    floor = ndimage.uniform_filter(inside.astype(np.float32), size=size, mode="constant")
+    total = _box(np.where(weight > 0, height, 0.0).astype(np.float32), size)
+    count = _box(weight, size)
+    floor = _box(inside.astype(np.float32), size)
     cells = float(along * across)
     with np.errstate(all="ignore"):
         mean = total / count
@@ -202,11 +202,17 @@ def _change(height: NDArray[np.float32], measured: NDArray[np.bool_], inside: ND
     return np.where(hit, np.where(is_step, step, slope), 0.0).astype(np.float32), hit & is_step
 
 
-def _risers(change: NDArray[np.float32], axis: int, options: FloorOptions) -> NDArray[np.bool_]:
+def _box(values: NDArray[np.float32], size: tuple[int, int]) -> NDArray[np.float32]:
+    """The mean of ``values`` over a ``size`` box round each cell, zero beyond the grid."""
+    rows = ndimage.uniform_filter1d(values, size[0], axis=0, mode="constant")
+    return np.asarray(ndimage.uniform_filter1d(rows, size[1], axis=1, mode="constant"), dtype=np.float32)
+
+
+def _risers(change: NDArray[np.floating], axis: int, options: FloorOptions) -> NDArray[np.bool_]:
     """The cells of ``change`` that form risers: lines across ``axis`` at least ``step_run`` long with few gaps, the
     floor climbing the same way along all of it."""
-    labels, _ = ndimage.label(change != 0, structure=np.ones((3, 3), dtype=bool))
-    keep = np.zeros(labels.max() + 1, dtype=bool)
+    labels, count = components(change != 0, np.ones((3, 3), dtype=bool))
+    keep = np.zeros(count + 1, dtype=bool)
     across = 1 - axis
     for label, sl in enumerate(ndimage.find_objects(labels), start=1):
         if sl is None:
@@ -359,7 +365,7 @@ def _held_rows(
         a = _median(height, measured, inside, axis, after, band)
         gb = _median(ground, has_ground, inside, axis, before, band)
         ga = _median(ground, has_ground, inside, axis, after, band)
-        if None in (b, a, gb, ga) or abs(a - b) <= options.max_lip or (ga - gb) * np.sign(a - b) < options.ground_share * abs(a - b):
+        if b is None or a is None or gb is None or ga is None or abs(a - b) <= options.max_lip or (ga - gb) * np.sign(a - b) < options.ground_share * abs(a - b):
             continue
         rows.append((r, b, a))
     if not rows:

@@ -10,6 +10,7 @@ import cv2
 import numpy as np
 import shapely
 from numpy.typing import NDArray
+from scipy import ndimage
 from shapely.geometry.base import BaseGeometry
 
 _SHIFT = 4
@@ -92,6 +93,24 @@ def even_odd(rings: Sequence[BaseGeometry]) -> BaseGeometry:
             depth[i] += 1
     out: BaseGeometry = shapely.Polygon()
     for d in range(int(depth.max()) + 1):
-        level = shapely.union_all([rings[i] for i in np.flatnonzero(depth == d)])
+        level = shapely.union_all([rings[int(i)] for i in np.flatnonzero(depth == d)])
         out = shapely.union(out, level) if d % 2 == 0 else shapely.difference(out, level)
     return shapely.make_valid(out)
+
+
+def distance(mask: NDArray[np.bool_]) -> NDArray[np.float64]:
+    """Each cell's distance (cells) to the nearest cell outside ``mask``: 0 outside it."""
+    return np.asarray(ndimage.distance_transform_edt(mask), dtype=np.float64)
+
+
+def nearest(mask: NDArray[np.bool_]) -> tuple[NDArray[np.intp], NDArray[np.intp]]:
+    """The row and column of each cell's nearest cell outside ``mask``."""
+    rows, cols = np.asarray(ndimage.distance_transform_edt(mask, return_distances=False, return_indices=True), dtype=np.intp)
+    return rows, cols
+
+
+def components(mask: NDArray[np.bool_], structure: NDArray[np.bool_]) -> tuple[NDArray[np.int32], int]:
+    """The connected parts of ``mask`` numbered from 1 (0 outside it), and how many there are."""
+    labels = np.zeros(mask.shape, dtype=np.int32)
+    ndimage.label(mask, structure=structure, output=labels)
+    return labels, int(labels.max())

@@ -7,13 +7,14 @@ from collections.abc import Sequence
 import attrs
 import numpy as np
 import shapely
+import shapely.ops
 from numpy.typing import NDArray
 from scipy import ndimage
 from shapely.geometry.base import BaseGeometry
 
 from arena_assets.impl.scan_floor.mesh import WorldMesh, sample_surface
 from arena_assets.impl.scan_floor.options import FloorOptions
-from arena_assets.impl.scan_floor.raster import Grid, even_odd
+from arena_assets.impl.scan_floor.raster import Grid, components, distance, even_odd
 from arena_assets.impl.scan_floor.surface import LevelSurface, measure
 from arena_assets.impl.splat_segment.walls import Point2D, WallChain2D
 
@@ -106,11 +107,11 @@ def grow_to_faces(
     walk = surface.walkable & ~barrier & allowed
 
     reach_cells, grow_cells = options.cells(options.reach), options.cells(options.grow)
-    from_floor = ndimage.distance_transform_edt(~seeds)
-    to_face = ndimage.distance_transform_edt(~surface.blocked)
+    from_floor = distance(~seeds)
+    to_face = distance(~surface.blocked)
     along = _walk_within(seeds, walk, reach_cells)
     cand = along & ~seeds & ((from_floor <= grow_cells) | ((from_floor <= reach_cells) & (from_floor + to_face <= reach_cells + 1.0)))
-    labels, _ = ndimage.label(cand | seeds, structure=_FOUR)
+    labels, _ = components(cand | seeds, _FOUR)
     keep = np.unique(labels[seeds])
     grown = np.isin(labels, keep[keep > 0]) & ~f0
 
@@ -120,14 +121,15 @@ def grow_to_faces(
     floor1 = _without_new_gaps(_join(floor0, _outline(grid, new_cells, f0, options)), floor0, options.post_area) if new_cells.any() else floor0
 
     new_walls = _retrace(shell, floor0, floor1) + other
-    new_zones, zone_added = _grow_zones(zones, grid, new_cells, joined, floor1, options)
+    inner = grid.fill(carved_geom) & allowed & f0 if not carved_geom.is_empty else np.zeros(grid.shape, dtype=bool)
+    new_zones, zone_added = _grow_zones(zones, grid, new_cells, joined, inner, floor1, options)
     return FloorGrowth(
         zones=new_zones,
         walls=tuple(new_walls),
         floor_before=floor0,
         floor_after=floor1,
         zone_added_m2=zone_added,
-        posts_closed=int(ndimage.label(posts, structure=_FOUR)[1]),
+        posts_closed=components(posts, _FOUR)[1],
         surface=surface,
     )
 
@@ -137,7 +139,7 @@ def _walk_within(seeds: NDArray[np.bool_], walk: NDArray[np.bool_], cells: float
     end of a thin wall does not spread on behind it."""
     out = seeds.copy()
     for i in range(int(np.ceil(cells))):
-        out |= ndimage.binary_dilation(out, structure=_FOUR if i % 2 == 0 else _EIGHT) & walk
+        out |= np.asarray(ndimage.binary_dilation(out, structure=_FOUR if i % 2 == 0 else _EIGHT), dtype=bool) & walk
     return out
 
 
@@ -145,18 +147,18 @@ def _joined_footprints(f0: NDArray[np.bool_], carved: NDArray[np.bool_], options
     """Carved footprints (connected parts) within ``options.reach`` of the floor."""
     if not carved.any():
         return carved
-    near = ndimage.distance_transform_edt(~f0) <= options.cells(options.reach)
-    labels, _ = ndimage.label(carved, structure=_FOUR)
+    near = distance(~f0) <= options.cells(options.reach)
+    labels, _ = components(carved, _FOUR)
     keep = np.unique(labels[carved & near])
     return np.isin(labels, keep[keep > 0])
 
 
 def _closed_gaps(f0: NDArray[np.bool_], f1: NDArray[np.bool_], options: FloorOptions) -> NDArray[np.bool_]:
     """Gaps in ``f1`` under ``options.post_area`` that ``f0`` did not enclose already (posts the growth closed round)."""
-    outside0, _ = ndimage.label(~f0, structure=_FOUR)
+    outside0, _ = components(~f0, _FOUR)
     border0 = np.unique(np.concatenate([outside0[0], outside0[-1], outside0[:, 0], outside0[:, -1]]))
     open0 = np.isin(outside0, border0[border0 > 0])
-    gaps, n = ndimage.label(~f1, structure=_FOUR)
+    gaps, n = components(~f1, _FOUR)
     if n == 0:
         return np.zeros(f0.shape, dtype=bool)
     border = np.unique(np.concatenate([gaps[0], gaps[-1], gaps[:, 0], gaps[:, -1]]))
@@ -173,7 +175,7 @@ def _outline(grid: Grid, cells: NDArray[np.bool_], under: NDArray[np.bool_], opt
 
     Cell edges and the old outline do not line up; the overlap leaves no sliver between them, also after simplifying.
     """
-    reach = ndimage.binary_dilation(cells, structure=_FOUR, iterations=_OVERLAP) & under
+    reach = np.asarray(ndimage.binary_dilation(cells, structure=_FOUR, iterations=_OVERLAP), dtype=bool) & under
     return shapely.simplify(grid.polygons(cells | reach), options.simplify, preserve_topology=True)
 
 
@@ -232,18 +234,27 @@ def _grow_zones(
     grid: Grid,
     new_cells: NDArray[np.bool_],
     joined: NDArray[np.bool_],
+    inner: NDArray[np.bool_],
     floor1: BaseGeometry,
     options: FloorOptions,
 ) -> tuple[tuple[tuple[Point2D, ...], ...], tuple[float, ...]]:
     """Each zone over the new floor cells it reaches first (4-connected) within ``options.reach`` of the zones or of a
-    joined carved footprint, so no zone runs along new floor beside floor that was in no zone; polygons as before."""
+    joined carved footprint, so no zone runs along new floor beside floor that was in no zone; polygons as before.
+
+    A carved footprint on floor in no zone (``inner``) that comes within ``options.reach`` of a zone joins it whole, as
+    a footprint joins the floor. A zone never closes round what is not its own: growth that would leave a hole is
+    split across it and only the parts that leave none are kept (a world.yaml zone is a ring)."""
     polys = [shapely.make_valid(shapely.Polygon(z)) if len(z) >= 3 else shapely.Polygon() for z in zones]
     label = np.zeros(grid.shape, dtype=np.int32)
     for i, poly in enumerate(polys):
         if not poly.is_empty:
             label[grid.fill(poly) & (label == 0)] = i + 1
-    near = ndimage.distance_transform_edt(~((label > 0) | joined)) <= options.cells(options.reach) + 2.0
-    free = new_cells & (label == 0) & near
+    reach = options.cells(options.reach) + 2.0
+    footprints, _ = components((joined | inner) & (label == 0), _FOUR)
+    near_zone = distance(label == 0) <= reach
+    whole = np.isin(footprints, np.setdiff1d(np.unique(footprints[near_zone]), [0]))
+    near = distance(~((label > 0) | joined | whole)) <= reach
+    free = ((new_cells & near) | whole) & (label == 0)
     while True:
         changed = False
         for axis, step in ((0, 1), (0, -1), (1, 1), (1, -1)):
@@ -263,15 +274,15 @@ def _grow_zones(
     added: list[float] = []
     for i, (zone, poly) in enumerate(zip(zones, polys, strict=True)):
         cells = free & (label == i + 1)
-        if not cells.any() or poly.is_empty:
-            out.append(tuple((float(x), float(y)) for x, y in zone))
-            added.append(0.0)
-            continue
-        part = shapely.intersection(_outline(grid, cells, label == i + 1, options), floor1)
-        grown = shapely.difference(_join(poly, part), shapely.difference(taken, poly))
-        pieces = [g for g in shapely.get_parts(shapely.set_precision(shapely.make_valid(grown), 1e-3)) if isinstance(g, shapely.Polygon)]
-        piece = shapely.Polygon(max(pieces, key=lambda g: g.intersection(poly).area).exterior) if pieces else shapely.Polygon()
-        if piece.is_empty or piece.area <= poly.area + 1e-6:
+        piece: BaseGeometry = shapely.Polygon()
+        if cells.any() and not poly.is_empty:
+            part = shapely.intersection(_outline(grid, cells, label == i + 1, options), floor1)
+            grown = shapely.difference(_join(poly, part), shapely.difference(taken, poly))
+            pieces = [g for g in shapely.get_parts(shapely.set_precision(shapely.make_valid(grown), 1e-3)) if isinstance(g, shapely.Polygon)]
+            if pieces:
+                main = max(pieces, key=lambda g: g.intersection(poly).area)
+                piece = _ring_with(poly, shapely.difference(main, poly), options.post_area)
+        if not isinstance(piece, shapely.Polygon) or piece.is_empty or piece.area <= poly.area + 1e-6:
             out.append(tuple((float(x), float(y)) for x, y in zone))
             added.append(0.0)
             continue
@@ -279,3 +290,25 @@ def _grow_zones(
         added.append(float(piece.area - poly.area))
         taken = shapely.union(taken, piece)
     return tuple(out), tuple(added)
+
+
+def _ring_with(base: BaseGeometry, extra: BaseGeometry, min_area: float) -> BaseGeometry:
+    """``base`` (a ring) with the parts of ``extra`` added that leave it a ring: a part that would close round a hole
+    is split across the hole and its halves tried in turn; holes under ``min_area`` are precision noise and filled."""
+    out = base
+    todo = sorted((p for p in shapely.get_parts(extra) if p.area >= min_area), key=lambda p: -p.area)
+    while todo:
+        part = todo.pop(0)
+        joined = shapely.set_precision(shapely.make_valid(shapely.union(out, part)), 1e-3)
+        if not isinstance(joined, shapely.Polygon):
+            continue
+        holes = [h for h in joined.interiors if shapely.Polygon(h).area >= min_area]
+        if not holes:
+            out = shapely.Polygon(joined.exterior)
+            continue
+        x = shapely.Polygon(holes[0]).representative_point().x
+        _, y0, _, y1 = part.bounds
+        halves = [h for h in shapely.get_parts(shapely.ops.split(part, shapely.LineString([(x, y0 - 1.0), (x, y1 + 1.0)]))) if h.area >= min_area]
+        if len(halves) > 1:
+            todo = sorted(todo + halves, key=lambda p: -p.area)
+    return out

@@ -7,6 +7,7 @@ from collections.abc import Callable
 import numpy as np
 import pytest
 import shapely
+from shapely.geometry.base import BaseGeometry
 
 pytest.importorskip("cv2")
 pytest.importorskip("scipy")
@@ -119,6 +120,45 @@ def test_carved_footprint_joins_and_floor_runs_to_the_wall_behind() -> None:
     # Only next to the footprint did anything change.
     assert shapely.difference(after, growth.floor_before).difference(footprint.buffer(0.35 + FloorOptions().simplify)).area < 1e-3
     assert growth.zone_added_m2[0] > 0.2
+
+
+def _hall(*posts: tuple[float, float, float, float]) -> WorldMesh:
+    """A 4 x 3 m room with 2 m walls and 2 m posts."""
+    parts = [
+        _box(-0.5, -0.5, -0.1, 4.5, 3.5, 0.0),
+        _box(-0.1, 0.0, 0.0, 0.0, 3.0, 2.0),
+        _box(4.0, 0.0, 0.0, 4.1, 3.0, 2.0),
+        _box(0.0, -0.1, 0.0, 4.0, 0.0, 2.0),
+        _box(0.0, 3.0, 0.0, 4.0, 3.1, 2.0),
+        *(_box(x0, y0, 0.0, x1, y1, 2.0) for x0, y0, x1, y1 in posts),
+    ]
+    offsets = np.cumsum([0] + [len(v) for v, _ in parts[:-1]])
+    return WorldMesh(vertices=np.concatenate([v for v, _ in parts]), faces=np.concatenate([f + o for (_, f), o in zip(parts, offsets, strict=True)]))
+
+
+def _ring(poly: BaseGeometry) -> list[tuple[float, float]]:
+    assert isinstance(poly, shapely.Polygon) and not poly.interiors
+    return [(float(x), float(y)) for x, y in list(poly.exterior.coords)[:-1]]
+
+
+def test_a_zone_never_closes_round_a_post() -> None:
+    # The zone wraps the post's loop but for a slit; growing round the post would close it round the post.
+    post = (1.85, 1.35, 2.15, 1.65)
+    inner = shapely.box(0.0, 0.0, 4.0, 3.0).buffer(-0.15, join_style="mitre")
+    loop = shapely.box(*post).buffer(0.15, join_style="mitre")
+    zone = shapely.difference(inner, shapely.union(loop, shapely.box(1.95, 1.7, 2.05, 3.0)))
+    growth = grow_to_faces([_ring(zone)], [_loop(inner), _loop(loop)], _hall(post))
+    grown = shapely.Polygon(growth.zones[0])
+    assert growth.zone_added_m2[0] > 0.5
+    assert grown.is_valid and grown.intersection(shapely.box(*post)).area < 0.01  # the post is 0.09 m²
+
+
+def test_a_footprint_on_floor_in_no_zone_joins_the_zone_it_reaches() -> None:
+    inner = shapely.box(0.0, 0.0, 4.0, 3.0).buffer(-0.15, join_style="mitre")
+    zone = shapely.difference(inner, shapely.box(1.0, 1.0, 2.0, 3.0))
+    footprint = shapely.box(0.8, 1.5, 1.6, 2.5)
+    growth = grow_to_faces([_ring(zone)], [_loop(inner)], _hall(), carved=footprint)
+    assert shapely.Polygon(growth.zones[0]).intersection(footprint).area == pytest.approx(footprint.area, abs=0.02)
 
 
 def test_other_walls_and_flights_stop_growth() -> None:
