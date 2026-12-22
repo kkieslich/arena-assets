@@ -7,7 +7,7 @@ import shutil
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import shapely
@@ -16,9 +16,6 @@ from PIL import Image
 
 from arena_assets.impl import ANNOTATION_NAME, collider
 from arena_assets.impl.collider_gen.gaussians import GaussianSet
-from arena_assets.impl.scan_floor.grow import grow_to_faces
-from arena_assets.impl.scan_floor.mesh import WorldMesh
-from arena_assets.impl.scan_floor.options import FloorOptions
 from arena_assets.impl.splat_segment.background import (
     BackgroundSubtractReport,
     CarvedBox3D,
@@ -52,6 +49,10 @@ from arena_assets.impl.splat_segment.walls import (
     flatten_carved_wall_protrusions,
     grow_zones_over_flattened_walls,
 )
+
+if TYPE_CHECKING:
+    # scan_floor builds on splat_segment.walls; imported where it is used, so either package can be imported first.
+    from arena_assets.impl.scan_floor import FloorOptions, WorldMesh
 
 
 @dataclass(frozen=True)
@@ -168,6 +169,8 @@ def grow_floor_under_carved_objects(
     The scan drew its boundary round each object standing at a wall, so the floor under it was in no zone; carving the
     object out leaves that floor bare.
     """
+    from arena_assets.impl.scan_floor import grow_to_faces
+
     carved = shapely.union_all([shapely.Polygon(fp.corners()) for fp in footprints if fp.width > 0 and fp.depth > 0])
     if carved.is_empty:
         return 0.0, False
@@ -484,6 +487,8 @@ def run_splat_world_pipeline(
         scan_collider_path = assets_obj_root / scan_model / f"{scan_model}{collider.SUFFIX}"
         if scan_collider_path.is_file():
             sx, sy, sz, syaw = _parse_pose_dict_or_seq(scan_entry.get("pose"))
+            from arena_assets.impl.scan_floor import WorldMesh
+
             world_mesh = WorldMesh.load(scan_collider_path, _pose_to_matrix4(sx, sy, sz, syaw))
             floor_grown, grew = grow_floor_under_carved_objects(level0, floor_footprints, world_mesh, flights=_level_flight_corners(active_dir, world_doc))
             walls_changed = walls_changed or grew

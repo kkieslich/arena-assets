@@ -889,3 +889,12 @@ def test_pipeline_grows_the_floor_under_a_carved_object_to_the_wall_behind(tmp_p
     off = tmp_path / "off"
     run_splat_world_pipeline(src, out_world=off, config=dataclasses.replace(cfg, grow_floor_under_objects=False))
     assert yaml.safe_load((off / "world.yaml").read_text(encoding="utf-8"))["levels"][0]["zones"][0]["polygon"] == room
+
+
+@pytest.mark.parametrize("first", ["arena_assets.impl.scan_floor", "arena_assets.impl.splat_segment"])
+def test_scan_floor_and_splat_segment_import_in_either_order(first: str) -> None:
+    import subprocess
+    import sys
+
+    second = "arena_assets.impl.splat_segment" if first.endswith("scan_floor") else "arena_assets.impl.scan_floor"
+    subprocess.run([sys.executable, "-c", f"import {first}, {second}"], check=True)
