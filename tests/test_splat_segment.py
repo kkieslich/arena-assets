@@ -496,7 +496,9 @@ def test_flattened_walls_grow_the_zones_over_the_freed_floor() -> None:
     rep = flatten_carved_wall_protrusions(walls, feet, margin=0.14)
     assert len(rep.changed) == 2  # the bulge flattened, the island dropped
 
-    zones, added = grow_zones_over_flattened_walls([list(room)], rep.changed)
+    other = [(20.0, 0.0), (22.0, 0.0), (22.0, 2.0), (20.0, 2.0)]
+    zones, added = grow_zones_over_flattened_walls([list(room), other], rep.changed)
+    assert zones[1] == other  # a zone nothing joined comes back as it was
     assert abs(added - 1.6 * 0.55) < 1e-3  # the bench pocket joins the room; the island was floor of the zone already
     import shapely
 

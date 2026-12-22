@@ -383,7 +383,7 @@ def grow_zones_over_flattened_walls(
     *,
     min_area_m2: float = 1e-4,
 ) -> tuple[list[list[Point2D]], float]:
-    """Zone polygons grown over the floor that flattened walls freed, and the area added.
+    """Zone polygons grown over the floor that flattened walls freed, and the area added; the other zones as given.
 
     A freed pocket is the area between a wall before and after flattening (the bulge it had around a carved object).
     The part of it outside every zone joins the zone it shares the longest edge with, so the zones and the walls keep
@@ -393,6 +393,7 @@ def grow_zones_over_flattened_walls(
     import shapely
 
     polys = [shapely.make_valid(shapely.Polygon(z)) if len(z) >= 3 else shapely.Polygon() for z in zones]
+    grown_ids: set[int] = set()
     added = 0.0
     for before, after in changed:
         pockets = _freed_pockets(before, after)
@@ -411,13 +412,14 @@ def grow_zones_over_flattened_walls(
             if isinstance(grown, shapely.Polygon) and not grown.is_empty:
                 added += grown.area - polys[best].area
                 polys[best] = grown
+                grown_ids.add(best)
     out: list[list[Point2D]] = []
-    for p in polys:
-        if isinstance(p, shapely.Polygon) and not p.is_empty:
+    for i, (p, zone) in enumerate(zip(polys, zones, strict=True)):
+        if i in grown_ids and isinstance(p, shapely.Polygon):
             ring = shapely.remove_repeated_points(shapely.set_precision(p, 1e-4)).exterior
             out.append([(float(x), float(y)) for x, y in list(ring.coords)[:-1]])
         else:
-            out.append([])
+            out.append([(float(x), float(y)) for x, y in zone])
     return out, added
 
 
