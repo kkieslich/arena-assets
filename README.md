@@ -279,6 +279,7 @@ Virtual cameras render depth images of the splat, in rings at robot sensor heigh
 `arena-assets splat-segment SCAN --detect --out-world WORLD` turns a scan bundle into a world with its objects carved out and tagged, and its tactile guidance strips drawn. SCAN is a world directory as the scan pipeline writes it:
 
 - `world.yaml` with the level's `zones`, `walls` and, where there are any, `stairs`, `escalators` and `ramps`;
+- for every wall `kind` in it, `assets/Common/Wall/<kind>/<kind>.yaml` in the bundle, unless Arena's own assets have that kind. The run checks this the way Arena resolves walls, before it starts and again on the written world, and stops on a kind it cannot resolve;
 - one object whose bundle under `assets/Common/Object/<model>/` holds the scan splat (`<model>.usda` over `<model>.gaussians.usdc`) and its collider mesh `<model>.collider.obj`. It is found by itself; `--scan-object NAME` names it when there are several.
 
 SCAN is never written to. WORLD is a copy of it with:
@@ -299,11 +300,23 @@ The stages, each kept in the work directory (`--work-dir`, default `WORLD.detect
 
 `--resume` reuses the stages already in the work directory, as long as the scan and the detection options are the same; a changed VLM model only redoes stage 4. `report.json` lists what was found and rejected, and the time and peak GPU memory of every stage.
 
-It needs `pip install './src[detect]'` (torch, torchvision, transformers, scipy, scikit-image). The detection models download from Hugging Face on first use: `IDEA-Research/grounding-dino-base`, `facebook/sam2.1-hiera-large` and `google/siglip-base-patch16-384`, changed with `--detector-model`, `--segmenter-model` and `--embedder-model`. They run on the GPU when torch sees one (`--device`).
+It needs `pip install './src[detect]'` (torch, torchvision, transformers, scipy, scikit-image, OpenCV, Shapely) and `arena_simulation_setup` from the Arena workspace, whose `WorldView` gives the walls (with stair sides and zone outlines, cut at doors) and the flights the floor masks are cut from. The detection models download from Hugging Face on first use: `IDEA-Research/grounding-dino-base`, `facebook/sam2.1-hiera-large` and `google/siglip-base-patch16-384`, changed with `--detector-model`, `--segmenter-model` and `--embedder-model`. They run on the GPU when torch sees one (`--device`).
 
 The VLM is any OpenAI-compatible server at `LLM_API_ENDPOINT`, the variable Arena's `vllm` feature sets. `--vlm-model` names the model it serves (default `Qwen/Qwen2.5-VL-7B-Instruct`; through Arena's proxy the served name, for example `qwen`). The scan stays on this machine: an endpoint that is not on this machine or the private network is refused unless `--allow-remote-vlm` is given, and nothing falls back to a hosted service. With Arena's `vllm` feature, set `model: Qwen/Qwen2.5-VL-7B-Instruct` and `reasoning_parser: none` in its `config.yaml` (Qwen2.5-VL does not think, and vLLM's `qwen3` parser would file its answers as reasoning; the run stops with an error then), and a `gpu_memory_utilization` that leaves room for the weights, about 17 GB.
 
 On a GPU too small for the detection models and the VLM together, run in two steps: `--candidates-only` stops before the VLM, then start the VLM server and run again with `--resume`.
+
+What it needs, measured on one NVIDIA H200 (other GPUs are slower; the memory is the same):
+
+| Scan | Gaussians | Floor extent | Cameras | Run time | Peak GPU memory (detection) | Peak RAM |
+|---|---|---|---|---|---|---|
+| one floor of a small building | 2.0 M | 22 × 26 m | 44 | 1 min | 13.2 GB | 3.3 GB |
+| one floor of a mid-size building | 5.7 M | 48 × 34 m | 92 | 2 min | 15.6 GB | 3.7 GB |
+| a large concourse | 16.6 M | 170 × 315 m | 880 | 17 min | 13.9 GB | 8-11 GB |
+
+- The detection models need about 14-16 GB whatever the scan size. The orthomosaic and tactile stages grow with the floor's extent: 11.4 GB for the large concourse (an 8600 × 15850 px orthomosaic), 3 GB for one floor.
+- The run time grows with the number of cameras, about 0.7 s each (4 views), and about 2 s for each 3D candidate the VLM looks at.
+- The VLM (Qwen2.5-VL-7B in bf16) needs its own 17 GB of weights plus a little cache, about 20 GB. A 24 GB GPU runs the two in turn with `--candidates-only` and `--resume`; a 40 GB or larger GPU runs both at once.
 
 ```sh
 pip install './src[detect]'
