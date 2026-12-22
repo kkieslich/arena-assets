@@ -149,12 +149,12 @@ class OpenAiChatVlm:
             message = reply["choices"][0]["message"]
         except (KeyError, IndexError, TypeError) as e:
             raise EndpointError(f"VLM endpoint {self.endpoint}: unexpected reply {str(reply)[:200]}") from e
-        content = message.get("content") if isinstance(message, dict) else None
-        if not content:
+        text = message.get("content") if isinstance(message, dict) else None
+        if not text:
             if isinstance(message, dict) and (message.get("reasoning_content") or message.get("reasoning")):
                 raise EndpointError(f"VLM endpoint {self.endpoint}: the reply came back as reasoning with no content; serve {self.model} without a reasoning parser")
             raise EndpointError(f"VLM endpoint {self.endpoint}: empty reply {str(reply)[:200]}")
-        return str(content)
+        return str(text)
 
 
 def system_prompt() -> str:
