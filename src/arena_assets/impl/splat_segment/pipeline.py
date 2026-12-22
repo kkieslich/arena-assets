@@ -189,7 +189,10 @@ def grow_floor_under_carved_objects(
         by_chain: dict[WallChain2D, dict[str, Any]] = {}
         for chain, wall in zip(chains, walls_doc, strict=True):
             by_chain.setdefault(chain, wall)
-        level["walls"] = [by_chain.get(w) or {"path": [[round(x, 4), round(y, 4)] for x, y in w.path], "closed": w.closed, "kind": w.kind} for w in growth.walls]
+        # Unchanged walls keep their place, so a diff of world.yaml shows only the re-traced loops.
+        kept, before = set(growth.walls), set(chains)
+        ordered = [w for w in chains if w in kept] + [w for w in growth.walls if w not in before]
+        level["walls"] = [by_chain.get(w) or {"path": [[round(x, 4), round(y, 4)] for x, y in w.path], "closed": w.closed, "kind": w.kind} for w in ordered]
     return float(sum(growth.zone_added_m2)), grown_zone or bool(dropped or new)
 
 
