@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import numpy as np
 import pytest
 import shapely
@@ -10,7 +12,7 @@ pytest.importorskip("cv2")
 pytest.importorskip("scipy")
 pytest.importorskip("skimage")
 
-from arena_assets.impl.scan_floor import BOUNDARY, FloorOptions, Grid, WorldMesh, grow_to_faces, outline_floor
+from arena_assets.impl.scan_floor import BOUNDARY, Flight, FloorOptions, Grid, WorldMesh, cut_flights, find_flights, grow_to_faces, outline_floor
 from arena_assets.impl.splat_segment.walls import WallChain2D
 
 # A 4 x 3 m room: walls 2 m high on x = 0 and 4, y = 0 and 3, a 0.5 m pillar at (2, 1.5), a 0.2 m platform over
@@ -127,3 +129,119 @@ def test_other_walls_and_flights_stop_growth() -> None:
     assert growth.floor_after.bounds[1] > 0.1
     assert not growth.floor_after.contains(shapely.Point(0.05, 1.5))
     assert glass in growth.walls
+
+
+def test_growth_does_not_spread_behind_a_thin_wall_past_its_end() -> None:
+    # A 5 cm partition at x = 1 from y = 0 to 2.5 with floor on both sides; the scanned floor is x 1.1-3, y 0.15-2.85.
+    floor = shapely.box(1.1, 0.15, 3.0, 2.85)
+    mesh = [_box(-0.5, -0.5, -0.1, 3.5, 3.5, 0.0), _box(0.95, 0.0, 0.0, 1.0, 2.5, 2.0)]
+    offsets = [0, len(mesh[0][0])]
+    hall = WorldMesh(vertices=np.concatenate([v for v, _ in mesh]), faces=np.concatenate([f + o for (_, f), o in zip(mesh, offsets, strict=True)]))
+    after = grow_to_faces([], [_loop(floor)], hall).floor_after
+    assert after.contains(shapely.Point(1.05, 1.0))
+    assert not after.intersects(shapely.box(0.5, 0.4, 0.94, 2.2))
+
+
+def _corridor() -> tuple[WorldMesh, np.ndarray, shapely.Polygon]:
+    """A corridor x 0-6, y 0-1.2 with a 0.15 m platform from x = 3 on and a 0.08 m ledge along its north wall before
+    it: the collider and the splat's flat floor points (2 cm apart, 5 mm noise)."""
+    parts = [
+        _box(-0.5, -0.5, -0.1, 3.0, 1.7, 0.0),
+        _box(3.0, -0.5, -0.1, 6.5, 1.7, 0.15),
+        _box(0.0, 1.05, 0.0, 3.0, 1.2, 0.08),
+        _box(0.0, -0.1, 0.0, 6.0, 0.0, 2.0),
+        _box(0.0, 1.2, 0.0, 6.0, 1.3, 2.0),
+    ]
+    offsets = np.cumsum([0] + [len(v) for v, _ in parts[:-1]])
+    mesh = WorldMesh(vertices=np.concatenate([v for v, _ in parts]), faces=np.concatenate([f + o for (_, f), o in zip(parts, offsets, strict=True)]))
+    rng = np.random.default_rng(3)
+    x, y = np.meshgrid(np.arange(0.01, 6.0, 0.02), np.arange(0.01, 1.2, 0.02))
+    x, y = x.ravel(), y.ravel()
+    z = np.where(x >= 3.0, 0.15, np.where(y >= 1.05, 0.08, 0.0)) + rng.normal(0.0, 0.005, x.size)
+    return mesh, np.column_stack([x, y, z]), shapely.box(0.0, 0.0, 6.0, 1.2)
+
+
+def test_a_step_across_a_corridor_is_a_flight_robots_cannot_take() -> None:
+    mesh, points, floor = _corridor()
+    flights = find_flights(points, floor, mesh)
+    assert len(flights) == 1
+    (flight,) = flights
+    assert flight.up == "+x"
+    assert flight.rise == pytest.approx(0.15, abs=0.02)
+    assert flight.base == pytest.approx(0.0, abs=0.02)
+    x0, y0, x1, y1 = flight.footprint.bounds
+    assert x0 < 3.0 < x1 and x1 - x0 <= 0.4
+    assert y0 <= 0.0 and y1 >= 1.2
+    assert not flight.is_ramp(FloorOptions())
+    entry = flight.entry("step_0_0", "0")
+    assert entry["floor"] is False and entry["to"] == "0" and entry["sides"]["left"]["kind"] == BOUNDARY
+
+    zone = [(0.0, 0.0), (6.0, 0.0), (6.0, 1.2), (0.0, 1.2)]
+    cut = cut_flights([zone], [_loop(floor)], flights)
+    assert [i for i, _ in cut.zones] == [0, 0]
+    assert len(shapely.get_parts(cut.floor)) == 2
+    assert shapely.symmetric_difference(outline_floor(cut.walls), cut.floor).area < 1e-3
+
+
+def test_level_floor_and_ledges_make_no_flight() -> None:
+    mesh, points, _ = _corridor()
+    flat = points[points[:, 0] < 3.0]
+    assert find_flights(flat, shapely.box(0.0, 0.0, 3.0, 1.2), mesh) == []
+
+
+def _corridor_rising(height: Callable[[np.ndarray], np.ndarray]) -> tuple[np.ndarray, shapely.Polygon, WorldMesh]:
+    """A corridor x 0-6, y 0-1.2 whose floor is ``height(x)`` high: the splat's flat floor points (2 cm apart, 5 mm
+    noise), the floor, and the collider (a 0.1 m height field)."""
+    gx, gy = np.meshgrid(np.arange(-0.5, 6.51, 0.1), np.arange(-0.5, 1.71, 0.1))
+    vertices = np.column_stack([gx.ravel(), gy.ravel(), height(gx.ravel())])
+    nx = gx.shape[1]
+    corner = (np.arange(gx.shape[0] - 1)[:, None] * nx + np.arange(nx - 1)[None, :]).ravel()
+    faces = np.concatenate([np.column_stack([corner, corner + 1, corner + nx + 1]), np.column_stack([corner, corner + nx + 1, corner + nx])])
+    rng = np.random.default_rng(5)
+    x, y = np.meshgrid(np.arange(0.01, 6.0, 0.02), np.arange(0.01, 1.2, 0.02))
+    x, y = x.ravel(), y.ravel()
+    points = np.column_stack([x, y, height(x) + rng.normal(0.0, 0.005, x.size)])
+    return points, shapely.box(0.0, 0.0, 6.0, 1.2), WorldMesh(vertices=vertices, faces=faces)
+
+
+def _slope(x0: float, x1: float, rise: float) -> Callable[[np.ndarray], np.ndarray]:
+    return lambda x: rise * np.clip((x - x0) / (x1 - x0), 0.0, 1.0)
+
+
+def test_slopes_are_measured_from_plateau_to_plateau() -> None:
+    options = FloorOptions()
+    assert all(f.is_ramp(options) for f in find_flights(*_corridor_rising(_slope(2.0, 4.0, 0.12)), options))
+    (steep,) = find_flights(*_corridor_rising(_slope(2.5, 3.5, 0.3)), options)
+    assert not steep.is_ramp(options) and steep.slope == pytest.approx(0.3, abs=0.06)
+    (steps,) = find_flights(*_corridor_rising(lambda x: 0.1 * (x >= 3.0) + 0.12 * (x >= 3.35)), options)
+    assert not steps.is_ramp(options) and steps.rise == pytest.approx(0.22, abs=0.03)
+
+
+@pytest.mark.parametrize(("gap", "rise"), [(0.2, 0.25), (0.3, 0.2), (0.3, 0.15)])
+def test_floors_at_two_heights_do_not_grow_together(gap: float, rise: float) -> None:
+    # The collider climbs between them over the gap: too steep for floor, yet under a face's height.
+    _, _, mesh = _corridor_rising(_slope(3.0 - gap / 2.0, 3.0 + gap / 2.0, rise))
+    low, high = shapely.box(0.0, 0.0, 3.0 - gap / 2.0, 1.2), shapely.box(3.0 + gap / 2.0, 0.0, 6.0, 1.2)
+    growth = grow_to_faces(_zones(low) + _zones(high), [_loop(low), _loop(high)], mesh)
+    assert len(shapely.get_parts(growth.floor_after)) == 2
+
+
+def test_a_ridge_on_an_even_slope_is_no_step() -> None:
+    # 0.07 m apart over a metre, the floors either side of a 5 cm ridge only carry on the slope.
+    assert find_flights(*_corridor_rising(lambda x: 0.07 * x + 0.05 * (np.abs(x - 3.0) < 0.05))) == []
+
+
+def test_floors_either_side_of_a_gap_make_no_step() -> None:
+    points, floor, mesh = _corridor_rising(lambda x: 0.2 * (x >= 3.0))
+    apart = shapely.difference(floor, shapely.box(2.95, -1.0, 3.05, 2.0))
+    assert find_flights(points[np.abs(points[:, 0] - 3.0) > 0.05], apart, mesh) == []
+
+
+def test_a_flight_inside_a_zone_splits_it() -> None:
+    flight = Flight(mouth=(2.0, 1.5), up="+x", length=0.4, width=1.0, base=0.0, rise=0.2, slope=0.5, risers=2)
+    zone = [(0.0, 0.0), (4.0, 0.0), (4.0, 3.0), (0.0, 3.0)]
+    cut = cut_flights([zone], [_loop(shapely.Polygon(zone))], [flight])
+    pieces = [shapely.Polygon(ring) for _, ring in cut.zones]
+    assert len(pieces) == 2 and all(not p.interiors for p in pieces)
+    assert sum(p.area for p in pieces) == pytest.approx(12.0 - 0.4, abs=1e-3)
+    assert all(p.intersection(flight.footprint).area < 1e-6 for p in pieces)

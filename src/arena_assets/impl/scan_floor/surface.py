@@ -23,7 +23,7 @@ class LevelSurface:
     seen: NDArray[np.bool_]
     """The collider has floor in the cell."""
     supported: NDArray[np.bool_]
-    """The collider has floor, the rounded foot of a face, or low clutter in the cell (carved footprints count too)."""
+    """The collider has floor or the rounded foot of a face in the cell (carved footprints count too)."""
     lip: NDArray[np.bool_]
     """The floor height drops by more than ``options.max_lip`` to a neighbouring cell (the top edge of a step or a drop)."""
     blocked: NDArray[np.bool_]
@@ -61,13 +61,15 @@ def measure(samples: SurfaceSamples, grid: Grid, floor: NDArray[np.bool_], ignor
     height = z - floor_z.ravel()[idx]
     low = (height >= -options.max_lip) & (height < options.face_low)
     face = (height >= options.face_low) & (height <= options.high)
+    blocked = _cells(grid, idx[face])
+    fillet = ndimage.distance_transform_edt(~blocked) <= options.cells(options.fillet)
     return LevelSurface(
         grid=grid,
         floor_z=floor_z,
         seen=seen,
-        supported=seen | ignore | _cells(grid, idx[low]),
+        supported=seen | ignore | (_cells(grid, idx[low]) & fillet),
         lip=_lip(floor_z, options.max_lip),
-        blocked=_cells(grid, idx[face]),
+        blocked=blocked,
     )
 
 

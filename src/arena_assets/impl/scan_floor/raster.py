@@ -77,11 +77,7 @@ class Grid:
             return shapely.Polygon()
         from skimage import measure
 
-        rings = [
-            shapely.make_valid(shapely.Polygon(np.column_stack([self.x0 + (c[:, 1] - 0.5) * self.res, self.y0 + (c[:, 0] - 0.5) * self.res])))
-            for c in measure.find_contours(np.pad(mask, 1).astype(np.float32), 0.5)
-            if len(c) >= 4
-        ]
+        rings = [shapely.make_valid(shapely.Polygon(np.column_stack([self.x0 + (c[:, 1] - 0.5) * self.res, self.y0 + (c[:, 0] - 0.5) * self.res]))) for c in measure.find_contours(np.pad(mask, 1).astype(np.float32), 0.5) if len(c) >= 4]
         return even_odd(rings)
 
 

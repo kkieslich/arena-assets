@@ -21,6 +21,7 @@ BOUNDARY = "scan_boundary"
 """The wall kind that outlines a scan's walkable floor."""
 
 _FOUR = ndimage.generate_binary_structure(2, 1)
+_EIGHT = ndimage.generate_binary_structure(2, 2)
 _OVERLAP = 2
 """Cells by which a grown outline reaches back over the floor it grows from."""
 _NOTCH = 0.04
@@ -69,9 +70,10 @@ def grow_to_faces(
     """Grow the floor the closed ``scan_boundary`` loops outline by ``options.grow``, and up to ``options.reach`` where
     the collider shows a face within reach, so it ends at that face; then the zones over the new floor beside them.
 
-    Growth only crosses cells that are walkable: the collider has floor there at the local height, nothing at walking
-    height, no step edge, no steep slope. It never crosses another wall (open walls, other kinds) or a stair or
-    escalator footprint (``flights``). Gaps under ``options.post_area`` that it closes round become floor.
+    Growth only crosses cells that are walkable: the collider has floor there at the local height (or the rounded foot
+    of a face), nothing at walking height, no step edge, no steep slope. It never crosses another wall (open walls,
+    other kinds) or a stair or escalator footprint (``flights``). Gaps under ``options.post_area`` that it closes round
+    become floor.
 
     ``carved`` are the footprints of objects carved out of the scan into their own models: the collider is ignored
     there and a footprint within ``options.reach`` of the floor joins it whole, the floor then growing on from it to
@@ -106,7 +108,8 @@ def grow_to_faces(
     reach_cells, grow_cells = options.cells(options.reach), options.cells(options.grow)
     from_floor = ndimage.distance_transform_edt(~seeds)
     to_face = ndimage.distance_transform_edt(~surface.blocked)
-    cand = walk & ~seeds & ((from_floor <= grow_cells) | ((from_floor <= reach_cells) & (from_floor + to_face <= reach_cells + 1.0)))
+    along = _walk_within(seeds, walk, reach_cells)
+    cand = along & ~seeds & ((from_floor <= grow_cells) | ((from_floor <= reach_cells) & (from_floor + to_face <= reach_cells + 1.0)))
     labels, _ = ndimage.label(cand | seeds, structure=_FOUR)
     keep = np.unique(labels[seeds])
     grown = np.isin(labels, keep[keep > 0]) & ~f0
@@ -127,6 +130,15 @@ def grow_to_faces(
         posts_closed=int(ndimage.label(posts, structure=_FOUR)[1]),
         surface=surface,
     )
+
+
+def _walk_within(seeds: NDArray[np.bool_], walk: NDArray[np.bool_], cells: float) -> NDArray[np.bool_]:
+    """``walk`` cells within ``cells`` of ``seeds`` along ``walk`` (octagonal steps), so growth that has come round the
+    end of a thin wall does not spread on behind it."""
+    out = seeds.copy()
+    for i in range(int(np.ceil(cells))):
+        out |= ndimage.binary_dilation(out, structure=_FOUR if i % 2 == 0 else _EIGHT) & walk
+    return out
 
 
 def _joined_footprints(f0: NDArray[np.bool_], carved: NDArray[np.bool_], options: FloorOptions) -> NDArray[np.bool_]:
@@ -175,7 +187,7 @@ def _join(base: BaseGeometry, added: BaseGeometry) -> BaseGeometry:
 
 
 def _without_new_gaps(floor: BaseGeometry, before: BaseGeometry, max_area: float) -> BaseGeometry:
-    """``floor`` without the holes under ``max_area`` that are not holes of ``before`` as they were: slivers left by
+    """``floor`` without the holes and new islands under ``max_area`` that ``before`` did not have: slivers left by
     simplifying, and the bits of a pillar's old outline the floor grew round (the pillar is smaller than that)."""
     old_holes = [shapely.Polygon(r) for poly in shapely.get_parts(before) if isinstance(poly, shapely.Polygon) for r in poly.interiors]
 
@@ -184,7 +196,7 @@ def _without_new_gaps(floor: BaseGeometry, before: BaseGeometry, max_area: float
         return hole.area >= max_area or any(abs(h.area - hole.area) < 1e-6 and shapely.symmetric_difference(h, hole).area < 1e-6 for h in old_holes)
 
     parts = [shapely.Polygon(p.exterior, [r for r in p.interiors if kept(r)]) for p in shapely.get_parts(floor) if isinstance(p, shapely.Polygon)]
-    return shapely.union_all(parts)
+    return shapely.union_all([p for p in parts if p.area >= max_area or p.intersects(before)])
 
 
 def _ring_points(ring: shapely.LinearRing) -> tuple[Point2D, ...]:
